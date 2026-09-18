@@ -131,6 +131,13 @@ def default_config() -> Dict[str, Any]:
             key_mapping.VoiceTriggerMode.TOGGLE
         ),
         "voice_trigger_mode": "toggle",
+        # How the mic decision reaches the host application. "keyboard" is the
+        # original behaviour - synthesize the configured chord - and stays the
+        # default so an existing install is bit-for-bit unaffected. "ipc" is
+        # the explicit seam: the bridge owns the key and tells the host over a
+        # local named pipe, so the host never has to recognise a synthetic
+        # chord. See voice_trigger.py and docs/input-seam.md.
+        "voice_trigger": "keyboard",
         # Empty until the user explicitly picks one in settings; voice fails
         # closed while this is empty (see audio_output.resolve_selected_endpoint).
         # Both fields together disambiguate endpoints that share a display
@@ -178,6 +185,7 @@ def load_config(path: Path) -> Dict[str, Any]:
         _assert_no_forbidden_keys(stored)
         config.update(stored)
     _normalize_voice_hotkey(config)
+    _normalize_voice_trigger(config)
     return config
 
 
@@ -185,7 +193,29 @@ def save_config(path: Path, config: Dict[str, Any]) -> None:
     _assert_no_forbidden_keys(config)
     persisted = dict(config)
     _normalize_voice_hotkey(persisted)
+    _normalize_voice_trigger(persisted)
     _save_json_atomic(path, persisted)
+
+
+def _normalize_voice_trigger(config: Dict[str, Any]) -> None:
+    """Repair an unusable ``voice_trigger`` value to the safe default.
+
+    Repair rather than reject, matching ``_normalize_voice_hotkey``: a config
+    file is not a place to fail closed on a transport name, because the
+    consequence of failing would be a mic key that silently does nothing. An
+    unrecognised value falls back to ``keyboard`` - the behaviour that shipped
+    before this key existed - and never to ``ipc``, which would turn a typo
+    into a mic key that is inert until the host-side listener exists.
+    """
+
+    from . import voice_trigger as voice_trigger_module
+
+    raw = config.get("voice_trigger")
+    try:
+        resolved = voice_trigger_module.VoiceTriggerKind(raw)
+    except ValueError:
+        resolved = voice_trigger_module.VoiceTriggerKind.KEYBOARD
+    config["voice_trigger"] = resolved.value
 
 
 def _normalize_voice_hotkey(config: Dict[str, Any]) -> None:

@@ -28,7 +28,15 @@ import unittest
 from pathlib import Path
 
 from ovb_rc003 import app as app_module
-from ovb_rc003 import config, key_mapping, logging_setup, raw_input_windows, win32_input
+from ovb_rc003 import (
+    config,
+    key_mapping,
+    logging_setup,
+    raw_input_windows,
+    voice_controller,
+    voice_trigger,
+    win32_input,
+)
 from ovb_rc003.atvv_session import AudioStarted, AudioStopped, MicButtonPressed
 
 
@@ -1168,6 +1176,155 @@ class EventLoopOwnershipRegressionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertNotIn("ResourceWarning", result.stderr)
         self.assertNotIn("unclosed", result.stderr)
+
+
+def _raising_sender(error):
+    """A transport sender that fails the way a real one can."""
+
+    def sender(action, tokens):
+        raise error
+
+    return sender
+
+
+class VoiceTriggerDispatchTests(_AppWiringTestCase):
+    """The mic decision now travels through voice_trigger.py (the input seam).
+
+    These pin the two things the seam was introduced to change, and the one
+    thing it must not change: the shipped default still emits the same chord,
+    and the ipc transport's failures are *visible* in the log instead of
+    silent - which is the whole reason the seam exists. Measured 2026-09-18:
+    205 bridge sessions emitted the chord, the host admitted 70, and neither
+    log could tell the two apart.
+    """
+
+    #: Cannot exist, so "host absent" is guaranteed rather than dependent on
+    #: whether the real host happens to be running on this machine.
+    _NO_SUCH_HOST = r"\\.\pipe\voicetyper-rc003-no-such-host-for-this-test"
+
+    def _capture_chord_calls(self):
+        """Swap all three chord functions for recorders; returns (calls, undo)."""
+
+        calls = []
+        originals = (
+            win32_input.send_voice_key_combo_tap,
+            win32_input.send_voice_key_combo_down,
+            win32_input.send_voice_key_combo_up,
+        )
+        recorder = lambda tokens: calls.append(tokens)  # noqa: E731
+        win32_input.send_voice_key_combo_tap = recorder
+        win32_input.send_voice_key_combo_down = recorder
+        win32_input.send_voice_key_combo_up = recorder
+
+        def undo():
+            (
+                win32_input.send_voice_key_combo_tap,
+                win32_input.send_voice_key_combo_down,
+                win32_input.send_voice_key_combo_up,
+            ) = originals
+
+        return calls, undo
+
+    def test_the_shipped_default_still_builds_the_keyboard_transport(self):
+        # The default must not change: an existing install has to behave
+        # exactly as it did before this module existed.
+        self.assertIsInstance(self.app._voice_trigger, voice_trigger.KeyboardTrigger)
+
+    def test_delivered_action_still_emits_the_chord_and_returns_true(self):
+        calls, undo = self._capture_chord_calls()
+        try:
+            with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO") as captured:
+                delivered = self.app._apply_voice_action(
+                    voice_controller.VoiceHostAction.TAP
+                )
+        finally:
+            undo()
+
+        self.assertTrue(delivered)
+        self.assertEqual(calls, [("ralt", "space")])
+        self.assertTrue(
+            any(
+                "voice host shortcut sent: tap ralt+space" in line
+                for line in captured.output
+            ),
+            captured.output,
+        )
+
+    def test_absent_host_fails_closed_and_never_injects_the_chord(self):
+        # The load-bearing negative control at the app level: if the ipc
+        # transport ever fell back to injecting the chord, this fails.
+        self.app._voice_trigger = voice_trigger.IpcTrigger(pipe_name=self._NO_SUCH_HOST)
+        calls, undo = self._capture_chord_calls()
+        try:
+            # One capture around all three calls, not one each: only the first
+            # logs, because the transition gate is doing its job.
+            with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO"):
+                for action in (
+                    voice_controller.VoiceHostAction.TAP,
+                    voice_controller.VoiceHostAction.KEY_DOWN,
+                    voice_controller.VoiceHostAction.KEY_UP,
+                ):
+                    self.assertFalse(self.app._apply_voice_action(action))
+        finally:
+            undo()
+
+        self.assertEqual(calls, [])
+
+    def test_an_absent_host_is_logged_once_per_transition_not_once_per_press(self):
+        # A day of presses against a host that is not running has to be one
+        # line in the log, not hundreds - otherwise the line is useless.
+        self.app._voice_trigger = voice_trigger.IpcTrigger(pipe_name=self._NO_SUCH_HOST)
+        with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO") as captured:
+            for _ in range(5):
+                self.assertFalse(
+                    self.app._apply_voice_action(voice_controller.VoiceHostAction.TAP)
+                )
+
+        absent_lines = [
+            line for line in captured.output if "voice trigger host_absent" in line
+        ]
+        self.assertEqual(len(absent_lines), 1, captured.output)
+        self.assertIn(self._NO_SUCH_HOST, absent_lines[0])
+
+    def test_the_absent_host_line_names_the_transport_and_the_reason(self):
+        self.app._voice_trigger = voice_trigger.IpcTrigger(pipe_name=self._NO_SUCH_HOST)
+        with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO") as captured:
+            self.app._apply_voice_action(voice_controller.VoiceHostAction.TAP)
+
+        line = [entry for entry in captured.output if "voice trigger" in entry][0]
+        self.assertIn("host_absent", line)
+        self.assertIn("ipc", line)
+        self.assertIn("no listener", line)
+
+    def test_unavailable_backend_still_logs_the_original_string(self):
+        # Preserved verbatim from before the seam: the string predates it.
+        self.app._voice_trigger = voice_trigger.KeyboardTrigger(
+            sender=_raising_sender(
+                win32_input.Win32InputUnavailableError("off windows")
+            )
+        )
+        with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO") as captured:
+            delivered = self.app._apply_voice_action(
+                voice_controller.VoiceHostAction.TAP
+            )
+
+        self.assertFalse(delivered)
+        self.assertTrue(
+            any(
+                "voice hotkey action skipped: no usable voice input backend" in line
+                for line in captured.output
+            ),
+            captured.output,
+        )
+
+    def test_a_transport_that_raises_oserror_does_not_escape_the_button_callback(self):
+        self.app._voice_trigger = voice_trigger.KeyboardTrigger(
+            sender=_raising_sender(OSError("partial delivery"))
+        )
+        with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO"):
+            self.assertFalse(
+                self.app._apply_voice_action(voice_controller.VoiceHostAction.TAP)
+            )
 
 
 async def _record_connect(connect_calls):

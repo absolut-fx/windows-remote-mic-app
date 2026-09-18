@@ -77,6 +77,7 @@ from . import (
     logging_setup,
     raw_input_windows,
     voice_controller,
+    voice_trigger,
     win32_input,
     win32_keys,
 )
@@ -116,6 +117,15 @@ class RC003App:
             key_mapping.VoiceTriggerMode(self._config["voice_trigger_mode"])
         )
         self._voice_hotkey = hotkey.HotkeySpec.parse(self._config["voice_hotkey"])
+        # How the decision below actually reaches the host. "keyboard" is the
+        # unchanged synthetic-chord path; "ipc" is the explicit seam. Either
+        # way the decision itself is still VoiceController's - this only
+        # carries it, and reports what became of it.
+        self._voice_trigger = voice_trigger.build_trigger(self._config["voice_trigger"])
+        # The last outcome the transport reported, so a host that stays absent
+        # is logged once per transition instead of once per session - 205
+        # sessions in one log would make the line useless.
+        self._voice_trigger_last_outcome: Optional[voice_trigger.TriggerOutcome] = None
         self._voice_audio_start_fallback_pending = False
         self._voice_audio_started_waiting_for_legacy_f5 = False
         # Raw Input and the ATVV control channel arrive on different worker
@@ -1006,13 +1016,19 @@ class RC003App:
             )
             return True
         try:
-            if action == voice_controller.VoiceHostAction.TAP:
-                win32_input.send_voice_key_combo_tap(tokens)
-            elif action == voice_controller.VoiceHostAction.KEY_DOWN:
-                win32_input.send_voice_key_combo_down(tokens)
-            else:
-                win32_input.send_voice_key_combo_up(tokens)
-            # Log the emission, not just the failures. The voice transport is
+            result = self._voice_trigger.notify(action, tokens)
+        except win32_input.Win32InputUnavailableError:
+            # Unreachable with the transports defined today - both report an
+            # outcome rather than raise - but a transport that raises must not
+            # turn a mic press into an unhandled exception. Same message and
+            # same return value as before the seam existed.
+            self._logger.info("voice hotkey action skipped: no usable voice input backend")
+            return False
+        except OSError:
+            self._logger.exception("voice hotkey action failed to fully deliver")
+            return False
+        if result.delivered:
+            # Log the emission, not just the failures. The keyboard transport is
             # `keybd_event`, which returns void and cannot report a delivery
             # failure, so without this line the bridge log cannot distinguish
             # "sent and the host ignored it" from "never sent at all" - and a
@@ -1023,15 +1039,25 @@ class RC003App:
                 "voice host shortcut sent: %s %s via %s",
                 action.value,
                 "+".join(tokens),
-                win32_input.voice_backend_name(),
+                result.backend,
             )
-            return True
-        except win32_input.Win32InputUnavailableError:
+        elif result.outcome is voice_trigger.TriggerOutcome.UNAVAILABLE:
+            # Preserved verbatim: this string predates the seam.
             self._logger.info("voice hotkey action skipped: no usable voice input backend")
-            return False
-        except OSError:
-            self._logger.exception("voice hotkey action failed to fully deliver")
-            return False
+        elif self._voice_trigger_last_outcome is not result.outcome:
+            # Whether the host is reachable is the one thing the synthetic-chord
+            # transport could never report, and it is the question the 58% miss
+            # turned on. Logged on a *transition* only - a whole day of presses
+            # against an absent host must be one line, not hundreds.
+            self._logger.info(
+                "voice trigger %s: %s (%s, %s)",
+                result.outcome.value,
+                action.value,
+                result.backend,
+                result.detail,
+            )
+        self._voice_trigger_last_outcome = result.outcome
+        return result.delivered
 
     def _open_playback_for_new_session(self) -> bool:
         if self._playback is not None:
