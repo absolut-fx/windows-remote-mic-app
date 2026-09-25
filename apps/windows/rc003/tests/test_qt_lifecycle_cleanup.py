@@ -97,7 +97,21 @@ class NoResourceWarningAtShutdownTests(unittest.TestCase):
             env=env,
             capture_output=True,
             text=True,
-            timeout=300,
+            # 300 s is below this subprocess's own runtime as of 2026-09-25.
+            # The subprocess re-discovers tests/ exactly as CI does, so it runs
+            # 1349 tests (the recursion guard above skips this one). Measured
+            # on 2026-09-25 by differencing two runs of the same command - the
+            # full suite at 645.587 s and 683.673 s against the same suite with
+            # this test skipped at 322.864 s - the subprocess alone costs
+            # 322.7 s and 360.8 s. A budget below the operation it bounds can
+            # never pass, and it fails as a *timeout*, which at a glance is
+            # indistinguishable from the ResourceWarning this test exists to
+            # catch. That was not hypothetical: the 645.587 s run is the one
+            # that failed, with subprocess.TimeoutExpired here and no other
+            # error in the suite. This is a local harness budget only - the CI
+            # gate is the substring grep in windows-rc003-ci.yml, and raising
+            # this number does not weaken that gate.
+            timeout=600,
         )
 
         self.assertEqual(

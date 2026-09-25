@@ -129,7 +129,22 @@ jobs:
       # warning, from this cause or any other unclosed-resource cause.
       - name: Run test suite
         shell: pwsh
-        timeout-minutes: 10
+        # 10 minutes is below this step's own runtime as of 2026-09-25. The
+        # step runs the whole suite, and that suite contains
+        # tests/test_qt_lifecycle_cleanup.py, which re-runs the whole suite
+        # once more as a guarded subprocess - so the step pays for a full pass
+        # plus a nested one. Measured locally with this exact command, twice:
+        # 645.587 s and 683.673 s (1350 tests, 0 ResourceWarning). Both exceed
+        # the 600 s this step was given, so in CI the step is cancelled before
+        # the ResourceWarning grep below it ever runs: a content gate that
+        # fails as a timeout, and a timeout looks the same at a glance as the
+        # warning it exists to catch.
+        #
+        # The suite really is that slow rather than merely unlucky - with the
+        # nested pass skipped the same command takes 322.864 s, so the nested
+        # pass is over half the cost. Raising this budget restores
+        # reachability; making the suite faster is separate work.
+        timeout-minutes: 15
         env:
           PYTHONPATH: src
           PYTHONUNBUFFERED: "1"
