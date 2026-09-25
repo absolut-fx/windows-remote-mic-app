@@ -481,5 +481,88 @@ class TerminalErrorTests(unittest.TestCase):
         self.assertIs(supervisor.last_error, boom)
 
 
+class WakeSeamTests(unittest.TestCase):
+    """The optional ``wake`` seam, added 2026-09-25.
+
+    Before it, nothing observed the device between attempts: a failed attempt
+    costs 15.65 s and the sleep after it is 60.017 s, so the bridge was blind
+    for 62 s and a press in that window left no trace in either log. ``wake``
+    lets a device that reappears end the wait early - see
+    advertisement_watcher.py.
+
+    These tests pin the two things that make it safe: it *replaces* ``sleep``
+    when supplied, and its absence changes nothing.
+    """
+
+    def test_the_wake_seam_replaces_sleep_and_keeps_the_loop_retrying(self):
+        attempts = []
+        wake_delays = []
+        sleep_calls = []
+
+        async def connect():
+            attempts.append(1)
+            raise RuntimeError("device asleep")
+
+        async def cleanup():
+            pass
+
+        async def fake_sleep(seconds):
+            sleep_calls.append(seconds)
+
+        async def fake_wake(seconds):
+            wake_delays.append(seconds)
+            # Yield, or run_forever spins the whole loop inside one step: none
+            # of connect/cleanup/this coroutine would otherwise reach an await
+            # point, so the supervisor task would never hand control back.
+            await asyncio.sleep(0)
+
+        async def scenario():
+            supervisor = ConnectionSupervisor(
+                connect, cleanup, sleep=fake_sleep, wake=fake_wake
+            )
+            task = asyncio.ensure_future(supervisor.run_forever())
+            for _ in range(40):
+                await asyncio.sleep(0)
+            await supervisor.stop()
+            await task
+
+        _run(scenario())
+        self.assertGreaterEqual(len(attempts), 3)
+        self.assertGreaterEqual(len(wake_delays), 2)
+        self.assertEqual(sleep_calls, [], "wake must replace sleep, not accompany it")
+        # The first delay is the policy's base (3 s +/- 10% jitter), not the
+        # 60 s cap - so a wake that returns early really is an early retry.
+        self.assertGreaterEqual(wake_delays[0], 2.7)
+        self.assertLessEqual(wake_delays[0], 3.3)
+
+    def test_without_a_wake_seam_sleep_is_used_exactly_as_before(self):
+        sleep_calls = []
+        attempts = []
+
+        async def connect():
+            attempts.append(1)
+            raise RuntimeError("device asleep")
+
+        async def cleanup():
+            pass
+
+        async def fake_sleep(seconds):
+            sleep_calls.append(seconds)
+            # Break out of the loop the way the pre-existing tests do: without
+            # an await point or a raise, run_forever would spin in one step.
+            if len(attempts) >= 3:
+                raise asyncio.CancelledError()
+
+        async def scenario():
+            supervisor = ConnectionSupervisor(connect, cleanup, sleep=fake_sleep)
+            with self.assertRaises(asyncio.CancelledError):
+                await supervisor.run_forever()
+
+        _run(scenario())
+        # Three attempts, so three sleeps: the third one is the raise, and it
+        # is recorded before it breaks out.
+        self.assertEqual(len(sleep_calls), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

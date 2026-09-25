@@ -20,6 +20,21 @@ WinRT/worker-thread callbacks (a BLE disconnect notification, an ATVV
 protocol error decoded on ble_transport_winrt.py's worker thread, a failed
 audio-playback write), so it now always hops onto the owning loop via
 ``loop.call_soon_threadsafe()`` instead of mutating the event directly.
+
+The inter-attempt wait is injectable, and since 2026-09-25 it is *two* seams
+rather than one (``sleep`` and ``wake``). The reason is the defect the loop had
+from the start: **nothing observed the device between attempts**, so a remote
+that woke up mid-sleep was invisible until the sleep expired. Measured
+2026-09-25 - a failed attempt costs 15.65 s and the sleep after it is 60.017 s,
+so the bridge was blind for 62 s and every press in that window left no trace
+in either log.
+
+``wake`` is an *addition*, never a replacement: when it is ``None`` the loop
+behaves exactly as it did before this parameter existed, which is what makes
+``advertisement_watcher`` safe to ship without hardware validation. See that
+module for why the wake signal is edge-triggered and why the latch is consumed
+by the sleep rather than cleared before it - together those two properties are
+what stop a waking device's advertisement burst from defeating the backoff.
 """
 
 from __future__ import annotations
@@ -33,6 +48,9 @@ from . import reconnect_policy
 ConnectFn = Callable[[], Awaitable[None]]
 CleanupFn = Callable[[], Awaitable[None]]
 SleepFn = Callable[[float], Awaitable[None]]
+#: Sleeps for the given delay, but may return early when the device reappears.
+#: ``advertisement_watcher.AdvertisementWake.sleep`` is the production one.
+WakeFn = Callable[[float], Awaitable[None]]
 
 
 class TerminalConnectionError(Exception):
@@ -68,6 +86,7 @@ class ConnectionSupervisor:
         sleep: SleepFn = asyncio.sleep,
         loop: Optional[asyncio.AbstractEventLoop] = None,
         policy: Optional[reconnect_policy.ReconnectPolicy] = None,
+        wake: Optional[WakeFn] = None,
     ) -> None:
         self._connect = connect
         self._cleanup = cleanup
@@ -92,6 +111,11 @@ class ConnectionSupervisor:
         self._policy = policy
         self._logger = logger
         self._sleep = sleep
+        # Optional: a sleep that returns early when the device reappears. None
+        # keeps the pre-2026-09-25 behaviour exactly, which is why every
+        # existing test passes this parameter's default. See the module
+        # docstring - this is an addition to the timer, never a replacement.
+        self._wake = wake
         # Captured at construction time (must happen on the loop that will
         # run run_forever()/stop()) so request_reconnect() can safely hop
         # back onto it from any other thread - see module docstring.
@@ -175,7 +199,14 @@ class ConnectionSupervisor:
                 # each consecutive failure advances the exponential backoff
                 # by one exponent with +/- 10% jitter, capped at max_delay.
                 delay = self._policy.next_automatic_delay()
-            await self._sleep(delay)
+            if self._wake is not None:
+                # May return early: the device advertised, so it is awake and a
+                # retry now is worth more than waiting out the backoff. When it
+                # does not fire this is `sleep(delay)`, so the schedule is the
+                # policy's and nothing else changes.
+                await self._wake(delay)
+            else:
+                await self._sleep(delay)
 
     async def stop(self) -> None:
         """Ends the loop after its current cleanup finishes. Safe to call

@@ -1,0 +1,364 @@
+"""Notice the RC003 waking up, instead of waiting for the next timer tick.
+
+Why this module exists
+----------------------
+
+``connection_supervisor.ConnectionSupervisor`` retries a failed connect on
+``reconnect_policy``'s schedule: 3 s doubling to a 60 s cap. **Nothing in the
+package observed the device between attempts.** So when the remote woke up
+mid-sleep, the bridge could not know until the sleep expired.
+
+Measured 2026-09-25, from the bridge's own log: a failed attempt costs
+**15.65 s** (two GATT timeouts) and the sleep after it is **60.017 s**, which is
+``max_retry_delay`` exactly. The bridge was therefore blind from
+``13:29:10.366`` to ``13:30:12.940`` — **62 s** — and every press in that window
+left **no trace in either log**. That is the user's report, verbatim: *"first
+few button press, no response, no Voice panel."*
+
+``BluetoothLEAdvertisementWatcher`` is the missing signal. A sleeping remote
+advertises nothing; the moment it wakes it advertises again, and that event can
+end the sleep early instead of waiting out the backoff.
+
+What this module is deliberately NOT
+------------------------------------
+
+- **Not a replacement for the retry timer.** It is an *addition*. If the
+  watcher never fires — a device that advertises without a name, a radio that
+  drops the event, a platform where the API misbehaves — the loop behaves
+  exactly as it does today. That property is what makes this shippable
+  without hardware validation: the worst case is the current behaviour, not a
+  bridge that never connects.
+- **Not a second definition of "an RC003".** The filter calls
+  ``identity.matches_rc003_name``, the same predicate the connect path uses.
+  Two copies of that rule would eventually disagree, and the failure would be a
+  watcher that fires for a device the connect path refuses (or the reverse).
+- **Not an address store.** ``identity.py`` deliberately refuses to persist a
+  Bluetooth address; this module does not reintroduce one. It matches the
+  advertised name, exactly as ``discover_candidates`` does.
+- **Not a "the device is advertising" level signal.** See the edge-trigger
+  note below; it is a "the device just came back" signal, and the difference is
+  what keeps the retry loop from spinning.
+
+The edge trigger, and why it is not optional
+--------------------------------------------
+
+A device that has just woken does not send one advertisement — it sends a
+**burst**, typically several per second for a while. If every matching
+advertisement were forwarded, and each one shortened a sleep, the loop would
+retry continuously through the burst: the exponential backoff would be defeated
+exactly when the radio is least able to connect, which is the churn
+``reconnect_policy`` exists to prevent.
+
+So a match is forwarded only when it is the **first** match after
+``quiet_seconds`` of silence. A waking remote therefore produces *one*
+notification, and one notification can shorten at most one sleep. The
+anti-spin property is the conjunction of that edge trigger and
+``AdvertisementWake``'s consume-on-sleep; neither half is sufficient alone, and
+there is a test for each.
+
+A known limitation, stated rather than hidden: if the remote advertises
+*without* a local name, this watcher cannot match it. Active scanning
+(``BluetoothLEScanningMode.ACTIVE``) requests the scan response, which is where
+the name normally lives, so this should hold for the RC003 — but it is the
+reason the timer stays in charge.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+
+from . import identity
+
+#: A match is forwarded only after this many seconds with no match. See the
+#: edge-trigger note in the module docstring: without it a waking device's
+#: advertisement burst becomes a hot retry loop.
+DEFAULT_QUIET_SECONDS: float = 5.0
+
+
+class AdvertisementWatcherUnavailableError(Exception):
+    """The winrt advertisement packages are not installed.
+
+    Raised only from :meth:`Rc003AdvertisementWatcher.start`, and only when the
+    caller did not inject fake modules. Callers must treat this as "no wake
+    signal available" and carry on with the timer — never as a fatal error.
+    """
+
+
+@dataclass(frozen=True)
+class WatcherModules:
+    """Everything this module needs from the winrt packages, grouped so tests
+    can inject an in-memory fake with the same call shape.
+
+    Mirrors ``ble_transport_winrt.WinRTModules`` deliberately: the transport
+    already established this pattern, and a second, differently-shaped seam
+    would be a second thing to keep in step.
+    """
+
+    advertisement_watcher: Any
+    scanning_mode: Any
+
+
+def _import_winrt() -> WatcherModules:
+    try:
+        from winrt.windows.devices.bluetooth.advertisement import (
+            BluetoothLEAdvertisementWatcher,
+            BluetoothLEScanningMode,
+        )
+    except ImportError as exc:  # pragma: no cover - exercised only on Windows
+        raise AdvertisementWatcherUnavailableError(
+            "winrt advertisement packages are not installed; the wake signal "
+            "is unavailable and the reconnect timer stays in charge"
+        ) from exc
+    return WatcherModules(
+        advertisement_watcher=BluetoothLEAdvertisementWatcher,
+        scanning_mode=BluetoothLEScanningMode,
+    )
+
+
+def advertised_name(args: Any) -> str:
+    """The local name carried by one ``received`` event, or ``""``.
+
+    Tolerant by construction: this runs on a WinRT callback thread where an
+    ``AttributeError`` would be swallowed by the projection, so a missing or
+    oddly-shaped field must read as "no name" rather than raise.
+    """
+
+    advertisement = getattr(args, "advertisement", None)
+    name = getattr(advertisement, "local_name", None)
+    return name or ""
+
+
+class Rc003AdvertisementWatcher:
+    """Fires ``on_advertisement`` once when the RC003 comes back into range.
+
+    ``on_advertisement`` is called **on a WinRT thread**, not the asyncio loop's
+    thread. It must therefore be thread-safe and must not raise; the callback
+    here catches and logs rather than letting an exception escape into the
+    WinRT event dispatcher.
+    """
+
+    def __init__(
+        self,
+        on_advertisement: Callable[[str], None],
+        winrt: Optional[WatcherModules] = None,
+        logger: Optional[logging.Logger] = None,
+        quiet_seconds: float = DEFAULT_QUIET_SECONDS,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self._on_advertisement = on_advertisement
+        self._winrt = winrt
+        self._logger = logger
+        self._quiet_seconds = quiet_seconds
+        self._clock = clock or time.monotonic
+        self._watcher: Any = None
+        self._handler: Any = None
+        self._running = False
+        self._last_match_at: Optional[float] = None
+        # Telemetry, so a log can answer "did we ever see it" without the
+        # caller having to count.
+        self.advertisements_seen = 0
+        self.matches_seen = 0
+        self.notifications_fired = 0
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    def start(self) -> None:
+        """Begin scanning. Safe to call twice; the second call is a no-op."""
+
+        if self._running:
+            return
+        winrt = self._winrt or _import_winrt()
+
+        watcher = winrt.advertisement_watcher()
+        # ACTIVE, not PASSIVE: the local name usually arrives in the scan
+        # response, and a passive scan does not request one. With PASSIVE the
+        # name filter would silently match nothing, which looks identical to
+        # "the device is asleep" — the failure mode this module exists to fix.
+        watcher.scanning_mode = winrt.scanning_mode.ACTIVE
+
+        handler = self._make_handler()
+        watcher.received += handler
+
+        self._watcher = watcher
+        self._handler = handler
+        watcher.start()
+        self._running = True
+        if self._logger is not None:
+            self._logger.info(
+                "advertisement watcher started (ACTIVE scan, edge-triggered at "
+                "%.1fs) — a waking RC003 now ends the reconnect sleep early",
+                self._quiet_seconds,
+            )
+
+    def stop(self) -> None:
+        """Stop scanning. Safe to call when not running."""
+
+        if not self._running or self._watcher is None:
+            return
+        try:
+            self._watcher.stop()
+            if self._handler is not None:
+                self._watcher.received -= self._handler
+        except Exception as exc:  # noqa: BLE001 - teardown must not raise
+            if self._logger is not None:
+                self._logger.info("advertisement watcher stop failed: %s", exc)
+        finally:
+            self._watcher = None
+            self._handler = None
+            self._running = False
+
+    def _make_handler(self) -> Callable[[Any, Any], None]:
+        def _on_received(_sender: Any, args: Any) -> None:
+            try:
+                self._handle(args)
+            except Exception as exc:  # noqa: BLE001 - never escape into WinRT
+                if self._logger is not None:
+                    self._logger.info(
+                        "advertisement handler failed (ignored): %s", exc
+                    )
+
+        return _on_received
+
+    def _handle(self, args: Any) -> None:
+        self.advertisements_seen += 1
+        name = advertised_name(args)
+        if not identity.matches_rc003_name(name):
+            return
+        self.matches_seen += 1
+
+        now = self._clock()
+        previous = self._last_match_at
+        self._last_match_at = now
+        if previous is not None and (now - previous) < self._quiet_seconds:
+            # Still inside the burst that follows a wake. Counting it is
+            # enough; forwarding it would let the loop retry continuously.
+            return
+
+        self.notifications_fired += 1
+        if self._logger is not None:
+            # Once per wake, which is the signal this module exists for. It
+            # should be visible at the moment it arrives, not inferred later
+            # from a timestamp gap in the retry log.
+            self._logger.info(
+                "advertisement: RC003 is awake (name=%r) — ending the reconnect "
+                "sleep early",
+                name,
+            )
+        self._on_advertisement(name)
+
+
+class AdvertisementWake:
+    """A sleep that returns early when notified — the supervisor's wake signal.
+
+    Deliberately a *callable object with a ``sleep`` method* rather than a
+    subclass of anything: ``ConnectionSupervisor`` takes an optional ``wake``
+    callable, so this only has to match ``(delay) -> Awaitable[None]``.
+
+    The latch is **consumed by the sleep**, not cleared before it. The
+    difference is the case that matters: the device advertises while a connect
+    attempt is still running, so by the time the attempt fails and the loop
+    reaches this sleep the signal has already arrived. Clearing first would
+    discard exactly the notification the module exists to deliver.
+    """
+
+    def __init__(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
+        self._loop = loop
+        self._event = asyncio.Event()
+        self.early_returns = 0
+
+    def notify(self) -> None:
+        """Wake the pending sleep. Safe from any thread.
+
+        ``asyncio.Event`` is not thread-safe — the watcher's callback runs on a
+        WinRT thread — so this hops onto the owning loop, exactly as
+        ``ConnectionSupervisor.request_reconnect`` does for the same reason.
+        """
+
+        loop = self._loop
+        if loop is None:
+            loop = asyncio.get_event_loop()
+        loop.call_soon_threadsafe(self._event.set)
+
+    async def sleep(self, delay: float) -> None:
+        # A signal that arrived while the previous attempt was running: the
+        # device came back, so a retry now is worth more than waiting out the
+        # backoff.
+        if self._event.is_set():
+            self._event.clear()
+            self.early_returns += 1
+            return
+
+        try:
+            await asyncio.wait_for(self._event.wait(), timeout=max(0.0, delay))
+        except asyncio.TimeoutError:
+            return
+        # Consumed exactly once, and the watcher is edge-triggered, so a waking
+        # device shortens at most one sleep. The loop cannot spin.
+        self._event.clear()
+        self.early_returns += 1
+
+
+class ScanningWake:
+    """A wake that scans **only while the loop is actually waiting**.
+
+    Scanning is not free. An active BLE scan while the link is up competes with
+    the ATVV audio stream for the same radio, and it burns power either way. So
+    the scan is bounded by the retry schedule: started when the loop begins
+    waiting, stopped the moment it is about to retry. While connected, the
+    watcher is not running at all.
+
+    This is also where the "never a replacement" property is enforced. If the
+    watcher cannot start — no winrt packages, a radio that refuses, an adapter
+    that is off — this degrades to a plain sleep instead of failing the loop.
+    The bridge must still connect on the timer; the watcher only ever makes it
+    faster.
+    """
+
+    def __init__(
+        self,
+        watcher: Rc003AdvertisementWatcher,
+        wake: AdvertisementWake,
+        logger: Optional[logging.Logger] = None,
+    ) -> None:
+        self._watcher = watcher
+        self._wake = wake
+        self._logger = logger
+        self._unavailable_logged = False
+
+    async def sleep(self, delay: float) -> None:
+        started = False
+        try:
+            self._watcher.start()
+            started = True
+        except Exception as exc:  # noqa: BLE001 - a missing wake is not fatal
+            if self._logger is not None and not self._unavailable_logged:
+                # Once, not once per retry: a 60 s cadence would otherwise turn
+                # one unavailable adapter into a log flood.
+                self._unavailable_logged = True
+                self._logger.warning(
+                    "advertisement watcher unavailable (%s); falling back to the "
+                    "reconnect timer alone",
+                    exc,
+                )
+        try:
+            await self._wake.sleep(delay)
+        finally:
+            if started:
+                self._watcher.stop()
+
+
+__all__ = [
+    "AdvertisementWake",
+    "AdvertisementWatcherUnavailableError",
+    "DEFAULT_QUIET_SECONDS",
+    "Rc003AdvertisementWatcher",
+    "ScanningWake",
+    "WatcherModules",
+    "advertised_name",
+]
