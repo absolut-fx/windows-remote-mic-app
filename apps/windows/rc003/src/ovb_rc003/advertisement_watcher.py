@@ -69,7 +69,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from . import identity
 
@@ -285,6 +285,18 @@ class AdvertisementWake:
             loop = asyncio.get_event_loop()
         loop.call_soon_threadsafe(self._event.set)
 
+    def __call__(self, delay: float) -> "Awaitable[None]":
+        """Satisfy the supervisor's ``WakeFn``: ``(delay) -> Awaitable[None]``.
+
+        This class's own docstring calls itself "a *callable object with a
+        ``sleep`` method*", and ``ConnectionSupervisor`` calls
+        ``await self._wake(delay)``. The method was there and the ``__call__``
+        was not, so the two halves of that contract did not meet - see the
+        matching note on ``ScanningWake.__call__`` for what it cost.
+        """
+
+        return self.sleep(delay)
+
     async def sleep(self, delay: float) -> None:
         # A signal that arrived while the previous attempt was running: the
         # device came back, so a retry now is worth more than waiting out the
@@ -330,6 +342,43 @@ class ScanningWake:
         self._wake = wake
         self._logger = logger
         self._unavailable_logged = False
+
+    def __call__(self, delay: float) -> "Awaitable[None]":
+        """Satisfy the supervisor's ``WakeFn``: ``(delay) -> Awaitable[None]``.
+
+        MEASURED DEFECT, 2026-09-26 - this method did not exist, and its absence
+        killed the bridge on its first failed connect.
+
+        ``ConnectionSupervisor.run_forever`` ends with::
+
+            if self._wake is not None:
+                await self._wake(delay)      # connection_supervisor.py:207
+
+        ``WakeFn`` is declared ``Callable[[float], Awaitable[None]]`` and this
+        object was passed straight in as ``wake`` (app.py:193), but neither this
+        class nor ``AdvertisementWake`` defined ``__call__``. So the first retry
+        after a failed connect raised ``TypeError: 'ScanningWake' object is not
+        callable``. Line 207 sits *outside* ``run_forever``'s try/except - that
+        only wraps ``_connect()`` - so the exception left ``run_forever()``,
+        left ``app.main()``'s bare ``asyncio.run(_run())``, and ended the
+        process.
+
+        Nothing was logged, because the settings window launches the bridge with
+        ``CREATE_NO_WINDOW`` and no bound std handles, so ``pythonw``'s stderr is
+        NULL and the traceback was discarded. The only trace was the shape of the
+        session: one connect attempt, one failure, the ``finally`` cleanup line,
+        and then silence - which is exactly what session 12 in the bridge log
+        looks like (``2026-09-26 09:20:08``: 1 try, 1 fail, never ready).
+
+        The unit tests did not catch it because ``WakeSeamTests`` injects a plain
+        ``async def fake_wake(seconds)`` - callable by construction - so the test
+        exercised a stand-in that satisfied a contract the real implementation
+        did not. ``WakeContractTests`` in the same module now drives the real
+        classes, and ``_live/verify_wake_fix_sensitivity.py`` proves those tests
+        go red when ``__call__`` is removed.
+        """
+
+        return self.sleep(delay)
 
     async def sleep(self, delay: float) -> None:
         started = False

@@ -7,6 +7,7 @@ import asyncio
 import threading
 import unittest
 
+from ovb_rc003 import advertisement_watcher
 from ovb_rc003.connection_supervisor import (
     ConnectionSupervisor,
     TerminalConnectionError,
@@ -562,6 +563,133 @@ class WakeSeamTests(unittest.TestCase):
         # Three attempts, so three sleeps: the third one is the raise, and it
         # is recorded before it breaks out.
         self.assertEqual(len(sleep_calls), 3)
+
+
+class WakeContractTests(unittest.TestCase):
+    """The REAL wake objects must satisfy ``WakeFn`` - not just the fakes.
+
+    Added 2026-09-26 after a P0 in production. ``WakeSeamTests`` above injects
+    ``async def fake_wake(seconds)``, which is callable by construction, so it
+    verified the seam against a stand-in that satisfied a contract the shipped
+    implementation did not:
+
+    * ``ConnectionSupervisor.run_forever`` calls ``await self._wake(delay)``
+      (``WakeFn = Callable[[float], Awaitable[None]]``, ``app.py:193`` passes a
+      real ``ScanningWake``);
+    * ``ScanningWake`` and ``AdvertisementWake`` each defined ``sleep(delay)``
+      and **neither defined ``__call__``**.
+
+    So the first retry after a failed connect raised ``TypeError: 'ScanningWake'
+    object is not callable`` at line 207 - outside the supervisor's try/except -
+    and the bridge process died instead of retrying. Silent, because the settings
+    window launches it with ``CREATE_NO_WINDOW`` and no bound std handles.
+
+    These tests drive the real classes, so they fail on the pre-fix code.
+    """
+
+    class _FakeWatcher:
+        """Stands in only for the WinRT watcher, which needs a real radio.
+
+        The bug was never here: ``ScanningWake``'s delegation to the watcher is
+        what ``ScanningWake``'s own ``sleep`` already exercised.
+        """
+
+        def __init__(self):
+            self.starts = 0
+            self.stops = 0
+
+        def start(self):
+            self.starts += 1
+
+        def stop(self):
+            self.stops += 1
+
+    def test_advertisement_wake_is_callable(self):
+        wake = advertisement_watcher.AdvertisementWake()
+        self.assertTrue(
+            callable(wake),
+            "ConnectionSupervisor calls `await self._wake(delay)`; "
+            "AdvertisementWake.sleep alone is not that interface",
+        )
+
+        async def scenario():
+            # The timeout path: no notification, so it must still return.
+            await wake(0.01)
+            # The early-return path: a notification that arrived first is
+            # consumed by the sleep, not discarded.
+            wake.notify()
+            await asyncio.sleep(0)
+            await wake(5.0)
+
+        _run(scenario())
+        self.assertGreaterEqual(wake.early_returns, 1)
+
+    def test_scanning_wake_is_callable_and_bounds_the_scan(self):
+        watcher = self._FakeWatcher()
+        scanning = advertisement_watcher.ScanningWake(
+            watcher, advertisement_watcher.AdvertisementWake()
+        )
+        self.assertTrue(
+            callable(scanning),
+            "this is the object app.py passes as `wake`",
+        )
+
+        async def scenario():
+            await scanning(0.01)
+
+        _run(scenario())
+        # The scan must be bounded by the wait: started once, stopped once.
+        self.assertEqual(watcher.starts, 1)
+        self.assertEqual(watcher.stops, 1)
+
+    def test_a_failed_connect_retries_with_the_real_scanning_wake(self):
+        """The production failure, reproduced end to end.
+
+        Pre-fix this raised ``TypeError: 'ScanningWake' object is not callable``
+        on the first retry, and ``await task`` below would re-raise it. The
+        bridge log's session 12 (2026-09-26 09:20:08: one try, one failure, the
+        cleanup line, then silence) is this test in production.
+        """
+
+        attempts = []
+
+        async def scenario():
+            loop = asyncio.get_event_loop()
+            wake = advertisement_watcher.AdvertisementWake(loop)
+            scanning = advertisement_watcher.ScanningWake(
+                self._FakeWatcher(), wake
+            )
+
+            async def connect():
+                attempts.append(1)
+                # The device advertised while this attempt was still running -
+                # the case the latch exists for. It must shorten this retry and
+                # must not end the loop.
+                wake.notify()
+                raise RuntimeError("device asleep")
+
+            async def cleanup():
+                pass
+
+            supervisor = ConnectionSupervisor(
+                connect, cleanup,
+                # A tiny positive delay: ReconnectPolicyConfig rejects 0
+                # ("base_delay_seconds must be > 0"). The wait does not depend on
+                # it anyway - connect() notifies the latch every time, so each
+                # retry returns immediately instead of on the timer.
+                retry_delay=0.001, max_retry_delay=0.001, wake=scanning,
+            )
+            task = asyncio.ensure_future(supervisor.run_forever())
+            for _ in range(200):
+                await asyncio.sleep(0)
+            await supervisor.stop()
+            await task          # pre-fix: re-raises the TypeError here
+
+        _run(scenario())
+        self.assertGreaterEqual(
+            len(attempts), 2,
+            "a failed connect must lead to another attempt",
+        )
 
 
 if __name__ == "__main__":
