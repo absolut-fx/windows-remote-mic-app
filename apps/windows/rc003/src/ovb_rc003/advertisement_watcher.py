@@ -56,6 +56,32 @@ anti-spin property is the conjunction of that edge trigger and
 ``AdvertisementWake``'s consume-on-sleep; neither half is sufficient alone, and
 there is a test for each.
 
+How the event is subscribed, and why the shape is written down here
+------------------------------------------------------------------
+
+winrt projects a WinRT event as **two methods**, not an attribute::
+
+    token = watcher.add_received(handler)   # -> EventRegistrationToken
+    watcher.remove_received(token)          # the TOKEN, never the handler
+
+There is no ``watcher.received`` and no ``+=``. That older surface belongs to
+the abandoned ``winrt`` 1.x package; the ``winrt-Windows.*`` 3.x projections
+this package depends on use the ``add_*``/``remove_*(token)`` convention.
+
+Measured 2026-09-27 against the real projection, and the numbers are the
+reason this paragraph exists rather than a one-line comment:
+
+- ``hasattr(BluetoothLEAdvertisementWatcher, "received")`` is ``False``.
+- ``remove_received(handler)`` raises ``TypeError: must be
+  EventRegistrationToken, not function``.
+- ``remove_received(token)`` is idempotent — a second call with the same
+  token does not raise.
+
+``start()`` therefore keeps the returned token, because the handler cannot be
+used to unsubscribe. Getting this wrong is **silent**: ``stop()`` catches
+``Exception`` to keep teardown from raising, so a ``TypeError`` there becomes
+one ``info`` line and a subscription that outlives the sleep.
+
 A known limitation, stated rather than hidden: if the remote advertises
 *without* a local name, this watcher cannot match it. Active scanning
 (``BluetoothLEScanningMode.ACTIVE``) requests the scan response, which is where
@@ -156,6 +182,10 @@ class Rc003AdvertisementWatcher:
         self._clock = clock or time.monotonic
         self._watcher: Any = None
         self._handler: Any = None
+        #: The EventRegistrationToken ``add_received`` returned. Kept because
+        #: ``remove_received`` takes the token, not the handler — see the
+        #: subscription note in the module docstring.
+        self._token: Any = None
         self._running = False
         self._last_match_at: Optional[float] = None
         # Telemetry, so a log can answer "did we ever see it" without the
@@ -183,10 +213,14 @@ class Rc003AdvertisementWatcher:
         watcher.scanning_mode = winrt.scanning_mode.ACTIVE
 
         handler = self._make_handler()
-        watcher.received += handler
+        # ``add_received``, not ``received +=``. The token it returns is the
+        # only thing ``remove_received`` accepts; keep it. See the module
+        # docstring for the measured shape of the real projection.
+        token = watcher.add_received(handler)
 
         self._watcher = watcher
         self._handler = handler
+        self._token = token
         watcher.start()
         self._running = True
         if self._logger is not None:
@@ -203,14 +237,18 @@ class Rc003AdvertisementWatcher:
             return
         try:
             self._watcher.stop()
-            if self._handler is not None:
-                self._watcher.received -= self._handler
+            if self._token is not None:
+                # The token, not self._handler. Passing the handler raises
+                # TypeError, and the ``except`` below would turn that into one
+                # info line — leaving the subscription alive past the sleep.
+                self._watcher.remove_received(self._token)
         except Exception as exc:  # noqa: BLE001 - teardown must not raise
             if self._logger is not None:
                 self._logger.info("advertisement watcher stop failed: %s", exc)
         finally:
             self._watcher = None
             self._handler = None
+            self._token = None
             self._running = False
 
     def _make_handler(self) -> Callable[[Any, Any], None]:

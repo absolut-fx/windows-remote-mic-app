@@ -40,27 +40,17 @@ def _run(coro):
         loop.close()
 
 
-class _FakeEvent:
-    """Mimics the winrt event surface ``watcher.received += handler`` uses."""
+class _FakeToken:
+    """Stands in for winrt's ``EventRegistrationToken``.
 
-    def __init__(self):
-        self.handlers = []
+    The real token is an opaque value that only its own ``add_received`` can
+    produce, and ``remove_received`` refuses anything else. Modelling that is
+    the point: a fake that accepted the handler would let a regression to
+    ``remove_received(self._handler)`` pass the suite.
+    """
 
-    def __iadd__(self, handler):
-        self.handlers.append(handler)
-        return self
-
-    def __isub__(self, handler):
-        self.handlers.remove(handler)
-        return self
-
-    def fire(self, args):
-        for handler in list(self.handlers):
-            handler(object(), args)
-
-    @property
-    def handler_count(self):
-        return len(self.handlers)
+    def __init__(self, handler):
+        self.handler = handler
 
 
 class _FakeScanningMode:
@@ -69,17 +59,58 @@ class _FakeScanningMode:
 
 
 class _FakeWatcher:
+    """A stand-in whose *subscription surface matches the real class*.
+
+    winrt 3.x projects ``received`` as ``add_received``/``remove_received``
+    methods, and ``remove_received`` takes the **token** that ``add_received``
+    returned. An earlier version of this fake instead offered
+    ``self.received = _FakeEvent()`` with ``__iadd__``/``__isub__``, which is
+    the abandoned winrt 1.x shape.
+
+    That fake is why ``watcher.received += handler`` shipped and why the wake
+    signal never existed on a real machine: the module was verified against a
+    double that satisfied a contract the shipped object does not. So this
+    class deliberately has **no** ``received`` attribute and no ``+=``, and
+    ``remove_received`` raises ``TypeError`` for anything that is not a token
+    this watcher issued. Do not add an attribute the real object lacks.
+    """
+
     def __init__(self):
         self.scanning_mode = None
-        self.received = _FakeEvent()
         self.start_calls = 0
         self.stop_calls = 0
+        self._handlers = []
+        self.remove_calls = []
+
+    # --- the surface BluetoothLEAdvertisementWatcher actually exposes ---
+
+    def add_received(self, handler):
+        self._handlers.append(handler)
+        return _FakeToken(handler)
+
+    def remove_received(self, token):
+        if not isinstance(token, _FakeToken):
+            raise TypeError(
+                "must be _FakeToken, not %s" % type(token).__name__
+            )
+        self._handlers.remove(token.handler)
+        self.remove_calls.append(token)
 
     def start(self):
         self.start_calls += 1
 
     def stop(self):
         self.stop_calls += 1
+
+    # --- test affordances; NOT part of the real API ---
+
+    def fire_received(self, args):
+        for handler in list(self._handlers):
+            handler(object(), args)
+
+    @property
+    def received_handler_count(self):
+        return len(self._handlers)
 
 
 class _FakeAdvertisement:
@@ -126,14 +157,14 @@ class NameFilterTests(unittest.TestCase):
     def test_a_matching_advertisement_fires_the_callback(self):
         watcher, created, names = _make_watcher()
         watcher.start()
-        created[0].received.fire(_FakeArgs(RC003_NAME))
+        created[0].fire_received(_FakeArgs(RC003_NAME))
         self.assertEqual(names, [RC003_NAME])
         self.assertEqual(watcher.matches_seen, 1)
 
     def test_a_non_matching_name_does_not_fire(self):
         watcher, created, names = _make_watcher()
         watcher.start()
-        created[0].received.fire(_FakeArgs(OTHER_NAME))
+        created[0].fire_received(_FakeArgs(OTHER_NAME))
         self.assertEqual(names, [])
         self.assertEqual(watcher.advertisements_seen, 1)
         self.assertEqual(watcher.matches_seen, 0)
@@ -158,7 +189,7 @@ class NameFilterTests(unittest.TestCase):
             with self.subTest(name=name):
                 watcher, created, fired = _make_watcher()
                 watcher.start()
-                created[0].received.fire(_FakeArgs(name))
+                created[0].fire_received(_FakeArgs(name))
                 self.assertEqual(
                     fired,
                     [name] if identity.matches_rc003_name(name) else [],
@@ -188,7 +219,7 @@ class StartStopTests(unittest.TestCase):
     def test_start_subscribes_and_starts_the_radio(self):
         watcher, created, _ = _make_watcher()
         watcher.start()
-        self.assertEqual(created[0].received.handler_count, 1)
+        self.assertEqual(created[0].received_handler_count, 1)
         self.assertEqual(created[0].start_calls, 1)
         self.assertTrue(watcher.running)
 
@@ -196,7 +227,7 @@ class StartStopTests(unittest.TestCase):
         watcher, created, _ = _make_watcher()
         watcher.start()
         watcher.stop()
-        self.assertEqual(created[0].received.handler_count, 0)
+        self.assertEqual(created[0].received_handler_count, 0)
         self.assertEqual(created[0].stop_calls, 1)
         self.assertFalse(watcher.running)
 
@@ -205,7 +236,7 @@ class StartStopTests(unittest.TestCase):
         watcher.start()
         watcher.start()
         self.assertEqual(len(created), 1)
-        self.assertEqual(created[0].received.handler_count, 1)
+        self.assertEqual(created[0].received_handler_count, 1)
         self.assertEqual(created[0].start_calls, 1)
 
     def test_stop_is_safe_when_never_started(self):
@@ -231,7 +262,7 @@ class StartStopTests(unittest.TestCase):
         )
         watcher = Rc003AdvertisementWatcher(on_advertisement=boom, winrt=modules)
         watcher.start()
-        created[0].received.fire(_FakeArgs(RC003_NAME))  # must not raise
+        created[0].fire_received(_FakeArgs(RC003_NAME))  # must not raise
         self.assertEqual(watcher.notifications_fired, 1)
 
 
@@ -243,7 +274,7 @@ class EdgeTriggerTests(unittest.TestCase):
         watcher, created, names = _make_watcher(clock=clock)
         watcher.start()
         for _ in range(5):
-            created[0].received.fire(_FakeArgs(RC003_NAME))
+            created[0].fire_received(_FakeArgs(RC003_NAME))
             clock.advance(0.2)
         self.assertEqual(names, [RC003_NAME])
         self.assertEqual(watcher.matches_seen, 5)
@@ -253,9 +284,9 @@ class EdgeTriggerTests(unittest.TestCase):
         clock = _FakeClock()
         watcher, created, names = _make_watcher(clock=clock)
         watcher.start()
-        created[0].received.fire(_FakeArgs(RC003_NAME))
+        created[0].fire_received(_FakeArgs(RC003_NAME))
         clock.advance(DEFAULT_QUIET_SECONDS + 0.1)
-        created[0].received.fire(_FakeArgs(RC003_NAME))
+        created[0].fire_received(_FakeArgs(RC003_NAME))
         self.assertEqual(names, [RC003_NAME, RC003_NAME])
         self.assertEqual(watcher.notifications_fired, 2)
 
@@ -265,12 +296,12 @@ class EdgeTriggerTests(unittest.TestCase):
         clock = _FakeClock()
         watcher, created, names = _make_watcher(clock=clock)
         watcher.start()
-        created[0].received.fire(_FakeArgs(RC003_NAME))
+        created[0].fire_received(_FakeArgs(RC003_NAME))
         for _ in range(5):
-            created[0].received.fire(_FakeArgs(OTHER_NAME))
+            created[0].fire_received(_FakeArgs(OTHER_NAME))
             clock.advance(0.2)
         clock.advance(DEFAULT_QUIET_SECONDS)
-        created[0].received.fire(_FakeArgs(RC003_NAME))
+        created[0].fire_received(_FakeArgs(RC003_NAME))
         self.assertEqual(names, [RC003_NAME, RC003_NAME])
 
 
@@ -376,8 +407,8 @@ class LoggingTests(unittest.TestCase):
         clock = _FakeClock()
         watcher, created, _ = _make_watcher(clock=clock, logger=logger)
         watcher.start()
-        created[0].received.fire(_FakeArgs(RC003_NAME))
-        created[0].received.fire(_FakeArgs(RC003_NAME))
+        created[0].fire_received(_FakeArgs(RC003_NAME))
+        created[0].fire_received(_FakeArgs(RC003_NAME))
 
         output = stream.getvalue()
         self.assertEqual(output.count("RC003 is awake"), 1)
@@ -416,8 +447,19 @@ class ScanningWakeTests(unittest.TestCase):
 
     def test_it_degrades_to_a_plain_sleep_when_the_watcher_cannot_start(self):
         class _RefusingWatcher:
+            """A radio that refuses to start. ``start()`` raises before the
+            module can mark itself running, so ``remove_received`` is never
+            reached — but the subscription surface is modelled anyway, because
+            a fake that is *missing* it would hide a wrong call shape."""
+
             def __init__(self):
-                self.received = _FakeEvent()
+                self.scanning_mode = None
+
+            def add_received(self, handler):
+                return _FakeToken(handler)
+
+            def remove_received(self, token):  # pragma: no cover - unreached
+                pass
 
             def start(self):
                 raise AdvertisementWatcherUnavailableError("no radio")
@@ -448,8 +490,19 @@ class ScanningWakeTests(unittest.TestCase):
         logger.setLevel(logging.WARNING)
 
         class _RefusingWatcher:
+            """A radio that refuses to start. ``start()`` raises before the
+            module can mark itself running, so ``remove_received`` is never
+            reached — but the subscription surface is modelled anyway, because
+            a fake that is *missing* it would hide a wrong call shape."""
+
             def __init__(self):
-                self.received = _FakeEvent()
+                self.scanning_mode = None
+
+            def add_received(self, handler):
+                return _FakeToken(handler)
+
+            def remove_received(self, token):  # pragma: no cover - unreached
+                pass
 
             def start(self):
                 raise AdvertisementWatcherUnavailableError("no radio")
@@ -511,26 +564,143 @@ class RealWinRTProjectionTests(unittest.TestCase):
 
         A module-level stub, a vendored shim or one of this file's own fakes
         would all satisfy the test above. What a stand-in cannot answer by
-        accident is the shape of the real projection: winrt's generated
-        projections are C extension types, so their ``__module__`` is the
-        extension ``_winrt`` and not the namespace package they are bound
-        into. A Python stub dropped into that namespace reports the package.
+        accident is that the object is a **C extension projection**: winrt's
+        generated types are instances of the ``winrt._winrt.IInspectable_Static``
+        metaclass, whereas any Python stub — however carefully shaped — has
+        ``type`` for a metaclass.
 
-        ``received`` is deliberately not checked: it is an instance-level
-        event, so it is absent from the class (measured 2026-09-27) even
-        though ``Rc003AdvertisementWatcher`` subscribes to it per instance.
+        **Do not assert an exact ``__module__`` here.** An earlier version of
+        this test asserted ``__module__ == "_winrt"``, which was measured on
+        one interpreter and is not a property of the package. Measured
+        2026-09-27, both venvs on this machine hold the identical
+        ``winrt-Windows.Devices.Bluetooth.Advertisement 3.2.1`` and disagree:
+
+        | interpreter | ``__module__`` |
+        |---|---|
+        | 3.11.15 (the runtime venv the bridge uses) | ``_winrt`` |
+        | 3.12.8 (this seam venv) | ``winrt._winrt_windows_devices_bluetooth_advertisement`` |
+
+        The module name is compiled into the per-ABI ``.pyd``, so it tracks the
+        Python minor version, not the winrt release. An exact match would pass
+        in one venv and fail in the other — a guard that depends on which
+        interpreter you happen to run. The metaclass is stable across both, so
+        that is what is asserted; ``"_winrt" in __module__`` is kept as a
+        secondary signal because both real spellings contain it and a stub
+        defined in the namespace package (``winrt.windows.devices.bluetooth.
+        advertisement``) does not.
         """
 
         modules = advertisement_watcher._import_winrt()
         self.assertIsNot(modules.advertisement_watcher, _FakeWatcher)
         self.assertIsNot(modules.scanning_mode, _FakeScanningMode)
-        self.assertEqual(modules.advertisement_watcher.__module__, "_winrt")
         self.assertEqual(
             modules.advertisement_watcher.__name__, "BluetoothLEAdvertisementWatcher"
         )
+        # The discriminator: a C projection's metaclass, not `type`.
+        self.assertEqual(type(modules.advertisement_watcher).__module__, "winrt._winrt")
+        self.assertEqual(type(modules.advertisement_watcher).__name__, "IInspectable_Static")
+        self.assertIn("_winrt", modules.advertisement_watcher.__module__)
         for attr in ("scanning_mode", "start", "stop"):
             self.assertTrue(hasattr(modules.advertisement_watcher, attr), attr)
         self.assertTrue(hasattr(modules.scanning_mode, "ACTIVE"))
+
+    def test_the_real_class_subscribes_the_way_the_module_subscribes(self):
+        """The API contract the module's subscription depends on.
+
+        ``Rc003AdvertisementWatcher`` calls ``add_received`` and then
+        ``remove_received`` **with the returned token**. This asserts that
+        shape against the real class, so a winrt release that changes it fails
+        here by name rather than as a silent warning at runtime.
+
+        An earlier version of this docstring claimed ``received`` was "an
+        instance-level event, so it is absent from the class". That was wrong
+        — measured 2026-09-27, the real projection has no ``received`` at any
+        level. The old-style attribute belongs to the abandoned ``winrt`` 1.x
+        package. The assertion below is what corrected it.
+        """
+
+        cls = advertisement_watcher._import_winrt().advertisement_watcher
+        self.assertTrue(hasattr(cls, "add_received"))
+        self.assertTrue(hasattr(cls, "remove_received"))
+        self.assertFalse(
+            hasattr(cls, "received"),
+            "winrt 3.x has no `received` attribute; `+=` subscription is the "
+            "abandoned winrt 1.x shape and does not exist here",
+        )
+
+    def test_remove_received_takes_the_token_not_the_handler(self):
+        """Why ``start()`` keeps the token rather than the handler.
+
+        The module stores what ``add_received`` returned, because the handler
+        itself is not an acceptable argument. Measured on the real projection:
+        ``remove_received(handler)`` raises ``TypeError: must be
+        EventRegistrationToken, not function``, and ``stop()`` catches
+        ``Exception`` — so getting this wrong would be one ``info`` line and a
+        subscription left alive past the sleep, not a visible failure.
+
+        The radio is never started: ``start``/``stop`` are replaced on the
+        class for the duration of the test, and restored in ``finally``.
+        """
+
+        cls = advertisement_watcher._import_winrt().advertisement_watcher
+        saved = (cls.start, cls.stop)
+        cls.start = lambda self: None
+        cls.stop = lambda self: None
+        try:
+            watcher = cls()
+
+            def handler(_sender, _args):
+                pass
+
+            token = watcher.add_received(handler)
+            self.assertIsNotNone(token)
+            self.assertEqual(type(token).__name__, "EventRegistrationToken")
+
+            with self.assertRaises(TypeError):
+                watcher.remove_received(handler)
+
+            watcher.remove_received(token)  # the token is what it accepts
+        finally:
+            cls.start, cls.stop = saved
+
+    def test_start_and_stop_drive_the_real_object(self):
+        """The gap that let this ship three times.
+
+        Every other test drives ``Rc003AdvertisementWatcher`` with a fake, so
+        none of them ever called its subscription path against the real
+        object. Against the previous code — ``watcher.received += handler`` —
+        this raises ``AttributeError: 'BluetoothLEAdvertisementWatcher' object
+        has no attribute 'received'`` from inside ``start()``, which does not
+        catch. That is the failure this test exists to make loud.
+
+        The radio is not switched on: only ``start``/``stop`` are replaced, and
+        only for this test. ``scanning_mode`` and both subscription methods are
+        the real projections, so the token captured is a real one.
+        """
+
+        modules = advertisement_watcher._import_winrt()
+        cls = modules.advertisement_watcher
+        saved = (cls.start, cls.stop)
+        cls.start = lambda self: None
+        cls.stop = lambda self: None
+        try:
+            watcher = Rc003AdvertisementWatcher(
+                on_advertisement=lambda _name: None, winrt=modules
+            )
+            watcher.start()
+            self.assertTrue(watcher.running)
+            self.assertIsNotNone(
+                watcher._token, "start() must keep the registration token"
+            )
+            self.assertEqual(
+                type(watcher._token).__name__, "EventRegistrationToken"
+            )
+
+            watcher.stop()
+            self.assertFalse(watcher.running)
+            self.assertIsNone(watcher._token)
+        finally:
+            cls.start, cls.stop = saved
 
     def test_a_missing_projection_raises_rather_than_degrading_silently(self):
         """The control for the two tests above.
