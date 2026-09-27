@@ -17,7 +17,7 @@ import asyncio
 import logging
 import unittest
 
-from ovb_rc003 import device_profile, identity
+from ovb_rc003 import advertisement_watcher, device_profile, identity
 from ovb_rc003.advertisement_watcher import (
     DEFAULT_QUIET_SECONDS,
     AdvertisementWake,
@@ -473,6 +473,103 @@ class ScanningWakeTests(unittest.TestCase):
         self.assertEqual(
             stream.getvalue().count("advertisement watcher unavailable"), 1
         )
+
+
+class RealWinRTProjectionTests(unittest.TestCase):
+    """The only tests here that touch the *real* winrt package.
+
+    Every other test in this file injects ``WatcherModules`` built from the
+    fakes above, which are importable by construction. That is the right
+    default - it keeps the module testable with no radio - but it means the
+    suite could not observe that the real projection was not installed.
+
+    Measured 2026-09-27: it was not. ``requirements.txt`` pinned seven winrt
+    projections and not ``Bluetooth.Advertisement``, so ``_import_winrt()``
+    raised on every real machine while these tests stayed green. The caller
+    logs that as a WARNING and degrades to the reconnect timer:
+
+        advertisement watcher unavailable (winrt advertisement packages are
+        not installed; the wake signal is unavailable and the reconnect timer
+        stays in charge)
+
+    The consequence, from the same logon: 18 connect attempts at ~75 s
+    intervals over 21 minutes, every one of them blind. A press in that window
+    delivers no frame and shows no panel - the reported "cold start".
+
+    These tests FAIL when the projection is absent. That is deliberate.
+    Absence is not a reason to skip; it is a broken environment, and a skip is
+    precisely the shape that hid this.
+    """
+
+    def test_the_real_winrt_advertisement_projection_imports(self):
+        modules = advertisement_watcher._import_winrt()
+        self.assertIsNotNone(modules.advertisement_watcher)
+        self.assertIsNotNone(modules.scanning_mode)
+
+    def test_the_real_projection_is_the_winrt_c_type_not_a_stand_in(self):
+        """Distinguishes "it imported" from "it imported the real thing".
+
+        A module-level stub, a vendored shim or one of this file's own fakes
+        would all satisfy the test above. What a stand-in cannot answer by
+        accident is the shape of the real projection: winrt's generated
+        projections are C extension types, so their ``__module__`` is the
+        extension ``_winrt`` and not the namespace package they are bound
+        into. A Python stub dropped into that namespace reports the package.
+
+        ``received`` is deliberately not checked: it is an instance-level
+        event, so it is absent from the class (measured 2026-09-27) even
+        though ``Rc003AdvertisementWatcher`` subscribes to it per instance.
+        """
+
+        modules = advertisement_watcher._import_winrt()
+        self.assertIsNot(modules.advertisement_watcher, _FakeWatcher)
+        self.assertIsNot(modules.scanning_mode, _FakeScanningMode)
+        self.assertEqual(modules.advertisement_watcher.__module__, "_winrt")
+        self.assertEqual(
+            modules.advertisement_watcher.__name__, "BluetoothLEAdvertisementWatcher"
+        )
+        for attr in ("scanning_mode", "start", "stop"):
+            self.assertTrue(hasattr(modules.advertisement_watcher, attr), attr)
+        self.assertTrue(hasattr(modules.scanning_mode, "ACTIVE"))
+
+    def test_a_missing_projection_raises_rather_than_degrading_silently(self):
+        """The control for the two tests above.
+
+        They only mean something if the import can fail. Blocking the real
+        package and re-calling ``_import_winrt()`` must raise
+        ``AdvertisementWatcherUnavailableError`` - if it returned normally, the
+        tests above would pass on a machine with no projection installed, and
+        the guard would be worthless.
+        """
+
+        import sys
+
+        blocked = "winrt.windows.devices.bluetooth.advertisement"
+        saved = sys.modules.pop(blocked, None)
+        finders = sys.meta_path[:]
+        sys.meta_path.insert(0, _BlockingFinder(blocked))
+        try:
+            with self.assertRaises(AdvertisementWatcherUnavailableError):
+                advertisement_watcher._import_winrt()
+        finally:
+            sys.meta_path[:] = finders
+            if saved is not None:
+                sys.modules[blocked] = saved
+
+
+class _BlockingFinder:
+    """A ``sys.meta_path`` finder that refuses one module name."""
+
+    def __init__(self, name):
+        self._name = name
+
+    def find_module(self, fullname, path=None):  # pragma: no cover - py2 shape
+        return None
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == self._name:
+            raise ImportError(f"blocked by _BlockingFinder: {fullname}")
+        return None
 
 
 if __name__ == "__main__":
