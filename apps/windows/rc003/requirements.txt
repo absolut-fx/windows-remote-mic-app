@@ -52,8 +52,23 @@ PySide6-Essentials==6.11.2
 # System, Networking, Radios, Rfcomm, ...) - none of which
 # ble_transport_winrt.py uses. Only the two exact projections this module's
 # real call surface needs are added.
+#
+# Bluetooth.Advertisement (measured 2026-09-27): advertisement_watcher.py's
+# real call surface needs a THIRD projection, and its absence is SILENT. The
+# watcher is the wake signal that lets ConnectionSupervisor retry when the
+# device appears instead of waiting out max_retry_delay, and
+# _import_winrt() catches ImportError and degrades to
+# "advertisement watcher unavailable ... the reconnect timer stays in
+# charge" - a WARNING, not a failure. So the module was written, unit-tested
+# (against an injected WatcherModules fake, which is importable by
+# construction) and committed, while every real environment fell back to the
+# timer. Observed 2026-09-27 after a logon: 18 connect attempts over 21
+# minutes before the GATT cache warmed, each blind for the full backoff.
+# Same failure shape as the WakeFn/__call__ defect in the same feature: a
+# seam verified against a double that the shipped object did not satisfy.
 winrt-runtime==3.2.1
 winrt-Windows.Devices.Bluetooth==3.2.1
+winrt-Windows.Devices.Bluetooth.Advertisement==3.2.1
 winrt-Windows.Devices.Bluetooth.GenericAttributeProfile==3.2.1
 winrt-Windows.Devices.Enumeration==3.2.1
 winrt-Windows.Storage.Streams==3.2.1
