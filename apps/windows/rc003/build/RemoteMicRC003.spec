@@ -128,6 +128,14 @@ hiddenimports = [
     "winrt.windows.devices.bluetooth.genericattributeprofile",
     "winrt.windows.devices.enumeration",
     "winrt.windows.storage.streams",
+    # The wake signal's projection. advertisement_watcher.py imports it lazily
+    # inside _import_winrt(), and that function catches ImportError and
+    # degrades to the reconnect timer with only a WARNING - so a frozen build
+    # missing this module would look like "the remote is asleep" rather than
+    # like a packaging fault. Listed here so the pin in requirements.txt and
+    # the runtime closure cannot drift apart; enforced by
+    # tests/test_build_artifacts.py's WinRTDependencyClosureContractTests.
+    "winrt.windows.devices.bluetooth.advertisement",
     # XRBM-024: find_all_async_aqs_filter()'s returned IAsyncOperation and
     # DeviceInformationCollection's iterator both come from these two
     # projections at runtime (see requirements.txt's XRBM-024 comment) -
