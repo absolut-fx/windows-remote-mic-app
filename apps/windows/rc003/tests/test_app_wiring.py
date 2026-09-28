@@ -26,6 +26,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from ovb_rc003 import app as app_module
 from ovb_rc003 import (
@@ -470,6 +471,126 @@ class HostHotkeyFailureSuppressesMicOpenTests(_AppWiringTestCase):
 
         self.assertEqual(self.app._ble_session.mic_open_calls, 1)
         self.assertTrue(self.app._voice.active)
+
+
+class DeadRightAltPathIsExplainedTests(_AppWiringTestCase):
+    """A physical F5 edge that the transform declines must say so.
+
+    Measured 2026-09-19, and the reason this class exists: two live logs carried
+    221 and 33 ``legacy F5 trigger received`` lines and **zero** right-Alt edges,
+    with nothing anywhere naming the cause. The shipped default is ``ralt+f5``,
+    which is not one of the three presets the transform understands, so the path
+    is dead - and silence made that indistinguishable from "the key was never
+    pressed at all". An explanation is the whole fix; these tests keep it honest.
+    """
+
+    def _configure(self, mode, hotkey):
+        self.app._voice.trigger_mode = mode
+        self.app._voice_hotkey = app_module.hotkey.HotkeySpec.parse(hotkey)
+
+    def _info_lines(self, action):
+        """Run ``action``; return the INFO+ lines the app logger emitted.
+
+        A plain handler rather than ``assertLogs``, and that is not a style
+        choice: ``assertLogs`` **fails the test when the logger stays silent**,
+        which is precisely the outcome the negative controls below assert. A
+        capture that cannot report "nothing was logged" cannot test for nothing.
+        """
+
+        logger = logging.getLogger(logging_setup.LOGGER_NAME)
+        lines = []
+
+        class _Sink(logging.Handler):
+            def emit(self, record):
+                lines.append(record.getMessage())
+
+        sink = _Sink(level=logging.INFO)
+        previous = logger.level
+        logger.addHandler(sink)
+        logger.setLevel(logging.INFO)
+        try:
+            action()
+        finally:
+            logger.removeHandler(sink)
+            logger.setLevel(previous)
+        return lines
+
+    @staticmethod
+    def _explanations(lines):
+        return [line for line in lines if "not transformed" in line]
+
+    def test_a_non_transformable_hold_hotkey_explains_itself_once(self):
+        """Once per configuration, not once per edge - this runs inside the
+        low-level hook, and a day of presses has to stay one line."""
+
+        self._configure(key_mapping.VoiceTriggerMode.HOLD, "ralt+f5")
+
+        def _six_edges():
+            for _ in range(6):
+                self.assertIsNone(self.app._transform_legacy_voice_key(0x74, True))
+
+        explained = self._explanations(self._info_lines(_six_edges))
+        self.assertEqual(
+            len(explained),
+            1,
+            f"six ignored F5 edges produced {len(explained)} explanations, "
+            "not one per configuration",
+        )
+        self.assertIn("ralt+f5", explained[0], "the line does not name the hotkey")
+        self.assertIn("ralt", explained[0], "the line does not name what is required")
+
+    def test_the_wrong_mode_is_explained_too(self):
+        """The gate is mode **and** hotkey, so a TOGGLE config with the right
+        chord is equally dead and equally worth saying out loud."""
+
+        self._configure(key_mapping.VoiceTriggerMode.TOGGLE, "ralt")
+
+        lines = self._info_lines(
+            lambda: self.app._transform_legacy_voice_key(0x74, True)
+        )
+        self.assertTrue(self._explanations(lines), f"nothing explained: {lines}")
+
+    def test_a_transformable_config_is_not_explained(self):
+        """The negative control: if the line fired unconditionally it would be
+        noise, and the test above would pass for the wrong reason."""
+
+        self._configure(key_mapping.VoiceTriggerMode.HOLD, "ralt")
+
+        lines = self._info_lines(
+            lambda: self.app._transform_legacy_voice_key(0x74, True)
+        )
+        self.assertEqual(
+            self._explanations(lines),
+            [],
+            "a working right-Alt path reported itself as not transformed",
+        )
+
+    def test_a_key_that_is_not_f5_is_not_explained(self):
+        """Only F5 is the legacy trigger; every other key must stay silent, or
+        the line would fire on ordinary typing."""
+
+        self._configure(key_mapping.VoiceTriggerMode.HOLD, "ralt+f5")
+
+        lines = self._info_lines(
+            lambda: self.app._transform_legacy_voice_key(0x41, True)  # 'A'
+        )
+        self.assertEqual(self._explanations(lines), [])
+
+    def test_a_changed_configuration_is_explained_again(self):
+        """The stored pair is what suppresses the repeat, so a settings change
+        that lands on a different dead chord must not be swallowed by it."""
+
+        self._configure(key_mapping.VoiceTriggerMode.HOLD, "ralt+f5")
+        self._info_lines(lambda: self.app._transform_legacy_voice_key(0x74, True))
+
+        self._configure(key_mapping.VoiceTriggerMode.TOGGLE, "ralt+f5")
+        lines = self._info_lines(
+            lambda: self.app._transform_legacy_voice_key(0x74, True)
+        )
+        self.assertTrue(
+            self._explanations(lines),
+            "a second, differently-broken configuration was not reported",
+        )
 
 
 class CorruptButtonBindingFailsClosedTests(_AppWiringTestCase):
@@ -1230,6 +1351,129 @@ class VoiceTriggerDispatchTests(_AppWiringTestCase):
         # exactly as it did before this module existed.
         self.assertIsInstance(self.app._voice_trigger, voice_trigger.KeyboardTrigger)
 
+    def test_the_startup_log_names_the_transport_the_config_selected(self):
+        """The seam's one load-bearing value must be readable without a press.
+
+        Every other single-path condition in ``app.py`` is logged at startup -
+        the legacy-key guard, the F5 transform, the HID tap - but the chosen
+        transport was not. So "which transport is in force" could only be
+        answered by triggering the mic key, and the moment that question gets
+        asked is the moment the key has already stopped working.
+
+        The second half is the load-bearing one: a config whose value is the
+        *opposite* of the default. A line that hard-coded either value passes
+        one half of this test and fails the other.
+        """
+
+        def startup_lines(voice_trigger_value: str):
+            """Build a real app over a config that names this transport."""
+
+            tmp = tempfile.TemporaryDirectory()
+            loop = None
+            try:
+                root = Path(tmp.name)
+                config.save_config(
+                    config.config_path(root),
+                    {**config.default_config(), "voice_trigger": voice_trigger_value},
+                )
+                with self.assertLogs(
+                    logging_setup.LOGGER_NAME, level="INFO"
+                ) as captured:
+                    _, loop = _build_app_with_owned_loop(root)
+            finally:
+                # Same ownership rule as _AppWiringTestCase.tearDown(): the
+                # call above owns the loop, so this frame detaches and closes
+                # it rather than leaving an ambient one behind (XRBM-026).
+                asyncio.set_event_loop(None)
+                if loop is not None:
+                    loop.close()
+                tmp.cleanup()
+            return [line for line in captured.output if "voice trigger transport" in line]
+
+        default_lines = startup_lines("keyboard")
+        self.assertEqual(len(default_lines), 1, default_lines)
+        self.assertIn("transport keyboard", default_lines[0])
+        self.assertIn("voice_trigger='keyboard'", default_lines[0])
+
+        ipc_lines = startup_lines("ipc")
+        self.assertEqual(len(ipc_lines), 1, ipc_lines)
+        self.assertIn("transport ipc", ipc_lines[0])
+        self.assertIn("voice_trigger='ipc'", ipc_lines[0])
+
+    def test_the_physical_f5_transform_pre_empts_the_seam(self):
+        """Selecting ``ipc`` does not by itself route the mic key through the pipe.
+
+        ``_apply_voice_action`` short-circuits when the physical F5-to-right-Alt
+        transform has already delivered the action, and that check does not look
+        at the transport. So with the HOLD preset (``ralt``) *and* ``ipc``
+        selected - the natural pairing for anyone switching the seam on, because
+        the preset is what that mode ships - the mic decision still travels as a
+        synthetic keystroke and the pipe is never written.
+
+        Nothing breaks, which is exactly why this needs pinning rather than
+        reporting: the chord works, so the only symptom is that the seam's whole
+        point - being able to say whether the host *received* the press - is
+        silently absent. ``docs/one-app-or-two.md`` states the intent the other
+        way round: "VoiceTyper's ``WH_KEYBOARD_LL`` hook comes out of this path
+        entirely." Reconciling those two is a design decision, not a fix; this
+        records which one the code does today.
+        """
+
+        self.app._voice.trigger_mode = key_mapping.VoiceTriggerMode.HOLD
+        self.app._voice_hotkey = app_module.hotkey.HotkeySpec.parse("ralt")
+        self.assertTrue(
+            self.app._legacy_voice_transform_enabled(),
+            "the HOLD preset is the case where the transform is armed",
+        )
+
+        calls = []
+
+        class _RecordingTrigger:
+            """Counts writes, so "the pipe was not written" becomes assertable."""
+
+            def notify(self, action, tokens):
+                calls.append(action)
+                return voice_trigger.TriggerResult(
+                    voice_trigger.TriggerOutcome.DELIVERED, "ipc"
+                )
+
+            def close(self):
+                pass
+
+        self.app._voice_trigger = _RecordingTrigger()
+
+        self.app._voice_legacy_transform_session = True
+        with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO") as captured:
+            delivered = self.app._apply_voice_action(
+                voice_controller.VoiceHostAction.KEY_DOWN
+            )
+        self.assertTrue(delivered)
+        self.assertEqual(
+            calls,
+            [],
+            "the transform already delivered it, so the pipe must stay quiet",
+        )
+        self.assertTrue(
+            any(
+                "already delivered by physical F5-to-right-Alt transform" in line
+                for line in captured.output
+            ),
+            captured.output,
+        )
+
+        # The control, and the reason the assertion above can fail at all:
+        # without the flag the very same call does write the pipe. Without this
+        # the test would also pass against an `_apply_voice_action` that never
+        # wrote anything, which is the shape of a check that proves nothing.
+        self.app._voice_legacy_transform_session = False
+        with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO"):
+            self.app._apply_voice_action(voice_controller.VoiceHostAction.KEY_DOWN)
+        self.assertEqual(
+            calls,
+            [voice_controller.VoiceHostAction.KEY_DOWN],
+            "without a transform delivery the pipe is the path, so this must write",
+        )
+
     def test_delivered_action_still_emits_the_chord_and_returns_true(self):
         calls, undo = self._capture_chord_calls()
         try:
@@ -1245,6 +1489,85 @@ class VoiceTriggerDispatchTests(_AppWiringTestCase):
         self.assertTrue(
             any(
                 "voice host shortcut sent: tap ralt+space" in line
+                for line in captured.output
+            ),
+            captured.output,
+        )
+
+    def test_the_ipc_line_does_not_name_a_chord_it_never_sent(self):
+        """The delivered-line must not fabricate a chord for the frame transport.
+
+        ``IpcTrigger.notify`` puts a *kind* on the wire and a ``seq`` in the
+        payload; the host resolves the configured hotkey itself. So the line the
+        live log actually produced on 2026-09-19 - ``key_up ralt+f5 via ipc`` -
+        named a chord that never crossed the pipe. The line still has to say an
+        emission happened, which is what it is for, so it keeps the action and
+        the transport and drops the chord.
+
+        Driven through a *real* ``IpcTrigger``, with the pipe faked at the
+        documented ``client_factory`` seam. Asserting the declaration on a
+        stand-in would only prove something about the stand-in, and standing up
+        a real pipe server would make this test's verdict depend on whether the
+        host app happens to be running - which is the coupling that turned the
+        named-pipe probe tests red earlier the same day.
+        """
+
+        class _SilentPipe:
+            """Accepts the handshake and swallows frames; records nothing."""
+
+            def connect(self):
+                pass
+
+            def handshake(self, bridge_name=voice_trigger.BRIDGE_NAME):
+                return {"accepted": True, "proto": voice_trigger.PROTO_VERSION}
+
+            def send(self, kind, payload=b""):
+                pass
+
+            def close(self):
+                pass
+
+        self.app._voice_hotkey = app_module.hotkey.HotkeySpec.parse("ralt+space")
+        self.assertFalse(
+            voice_trigger.IpcTrigger.delivers_tokens,
+            "the frame transport must declare that it does not send the chord",
+        )
+        self.app._voice_trigger = voice_trigger.IpcTrigger(
+            client_factory=lambda name, timeout: _SilentPipe()
+        )
+        with mock.patch.object(voice_trigger, "_wait_named_pipe", return_value=True):
+            with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO") as captured:
+                delivered = self.app._apply_voice_action(
+                    voice_controller.VoiceHostAction.KEY_UP
+                )
+
+        self.assertTrue(delivered)
+        sent = [line for line in captured.output if "voice host shortcut sent" in line]
+        self.assertEqual(len(sent), 1, captured.output)
+        self.assertIn("key_up", sent[0])
+        self.assertIn("via ipc", sent[0])
+        self.assertNotIn(
+            "ralt",
+            sent[0],
+            "the tokens are not what this transport sends, so the line must not "
+            "name them - the host resolves the hotkey itself",
+        )
+
+        # The control, and the reason the assertion above is not vacuous: the
+        # same call through the chord transport *does* name the tokens, so this
+        # cannot pass merely because nothing names a chord anywhere.
+        calls, undo = self._capture_chord_calls()
+        try:
+            self.app._voice_trigger = voice_trigger.KeyboardTrigger()
+            with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO") as captured:
+                self.app._apply_voice_action(voice_controller.VoiceHostAction.KEY_UP)
+        finally:
+            undo()
+
+        self.assertEqual(calls, [("ralt", "space")])
+        self.assertTrue(
+            any(
+                "voice host shortcut sent: key_up ralt+space via" in line
                 for line in captured.output
             ),
             captured.output,

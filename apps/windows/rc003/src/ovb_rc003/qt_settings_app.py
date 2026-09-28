@@ -112,6 +112,7 @@ from . import (
     hotkey_capture_windows,
     key_mapping,
     logging_setup,
+    notice_channel,
     remote_layout,
     raw_input_windows,
     resources,
@@ -808,6 +809,14 @@ def _load_qt_classes() -> dict:
                 self._config.get("tray_enabled", True)
             )
             self._tray_controller: Optional["tray_icon.TrayController"] = None
+            # The child->parent notice channel (see notice_channel's module
+            # docstring): the bridge process cannot reach the tray itself, and
+            # this is the wire it reports host absence over. Built in
+            # apply_runtime, not here, because a QLocalServer needs a live Qt
+            # runtime. Plain None rather than a lazily-created server: unlike
+            # TrayController there is nothing expensive to defer, only an
+            # ordering rule.
+            self._notice_server: Optional["notice_channel.NoticeServer"] = None
             self._tray_available: bool = False
             self._tray_status_text: str = ""
             # "Close the panel after boot up". Read with the same
@@ -883,6 +892,12 @@ def _load_qt_classes() -> dict:
             # window event filter so the filter's
             # ``_controller._tray_enabled`` check sees the live state.
             self._apply_tray_to_runtime()
+            # ...and the notice channel after the tray, because its handler
+            # notifies through ``_tray_controller`` - a notice arriving
+            # before that exists would have nowhere to go. A bridge that is
+            # already running and already host-absent will post one on its
+            # next press, so the window is not waiting on it.
+            self._start_notice_server()
             self.install_window_event_filter(window)
             self._refresh_start_with_windows_status()
             self._runtime_applied = True
@@ -1011,6 +1026,90 @@ def _load_qt_classes() -> dict:
             # explanation is refreshed here, not just when the flag changes.
             self.closeAfterBootStatusTextChanged.emit()
 
+        def _start_notice_server(self) -> None:
+            """Serve the bridge's notice pipe, if this process can.
+
+            Why this lives here rather than inside ``_apply_tray_to_runtime``:
+            the channel is not a tray concern. Its lifetime is the *window's*,
+            and that is the exact condition ``notice_channel.send_notice``'s
+            contract describes on the sending side ("no settings window is
+            listening" -> False). Gating it on the tray toggle would make that
+            False indistinguishable between "no window" and "tray off", for no
+            gain - the balloon is one consumer of a notice, not the channel.
+            A notice that arrives with no tray to show it in still gets a log
+            line, see ``_on_notice_from_bridge``.
+
+            Best-effort by design. A name the OS refuses returns False and is
+            logged at debug. Note that a *second* settings window is not that
+            case - Windows allows several instances of one pipe name, so both
+            would serve and a notice would reach one of them. See
+            ``NoticeServer.start``'s docstring; measured, not assumed.
+            """
+
+            if self._notice_server is not None:
+                return
+            server = notice_channel.NoticeServer(self._on_notice_from_bridge)
+            if not server.start():
+                return
+            self._notice_server = server
+            logger.info("notice channel served on %s", server.pipe_name)
+
+        def stopNoticeServer(self) -> None:
+            """Stop serving the bridge's notice pipe. Idempotent.
+
+            Deliberately **not** a ``@Slot``: QML never calls it, so decorating
+            it would only add a name to the orphaned-slot scan for nothing.
+            Called from ``run_settings_window``'s ``finally``, alongside
+            ``stopBridge`` - while the Qt runtime this server belongs to is
+            still fully alive.
+
+            Explicitly *not* from the module-level ``atexit`` hook: that hook
+            can run after ``_release_qt_classes_cache()`` has already fired, and
+            closing a ``QLocalServer`` against a torn-down Qt runtime is the
+            same ordering hazard XRBM-031 fixed for the diagnostics workers.
+            ``atexit`` remains the safety net for a caller that never reaches
+            ``run_settings_window()``; a leaked listener there is cleared by the
+            ``removeServer`` call in ``NoticeServer.start`` on the next run.
+            """
+
+            server = self._notice_server
+            self._notice_server = None
+            if server is None:
+                return
+            try:
+                server.stop()
+            except Exception:  # noqa: BLE001 - teardown must not raise
+                logger.exception("notice channel: stop failed")
+
+        def _on_notice_from_bridge(self, kind: str, detail: str) -> None:
+            """One notice from the bridge process, on the Qt main thread.
+
+            ``QLocalServer`` is event-loop driven, so the callback
+            ``NoticeServer`` was handed arrives here already marshalled - the
+            opposite direction from ``TrayController.notify``, which the
+            bridge's own thread reaches through a queued invocation.
+
+            A notice is a *convenience*; the durable record is the bridge's own
+            log line in ``app.py``, written once per outcome transition. So an
+            unrecognised ``kind`` is logged and dropped rather than guessed at,
+            and a notice arriving with no tray gets a line here instead of
+            vanishing.
+            """
+
+            if kind != notice_channel.KIND_HOST_ABSENT:
+                logger.info("notice from bridge: %s (%s)", kind, detail)
+                return
+            if self._tray_controller is None:
+                logger.info(
+                    "host absent, no tray to notify: %s",
+                    settings_ui.describe_host_absence(detail),
+                )
+                return
+            self._tray_controller.notify(
+                settings_ui.HOST_ABSENT_TITLE,
+                settings_ui.describe_host_absence(detail),
+            )
+
         def _on_tray_show_window(self) -> None:
             window = getattr(self, "_runtime_window", None)
             if window is None:
@@ -1018,9 +1117,48 @@ def _load_qt_classes() -> dict:
             try:
                 window.show()
                 window.raise_()
-                window.activateWindow()
+                self._activate_window(window)
             except Exception:
                 logger.exception("tray: failed to show settings window")
+
+        @staticmethod
+        def _activate_window(window) -> None:
+            """Bring the window to the front, whatever kind of window it is.
+
+            ``_runtime_window`` is ``QQmlApplicationEngine.rootObjects()[0]``,
+            and the root of ``main.qml`` is a ``Window`` - so it is a
+            ``QQuickWindow``, i.e. a ``QWindow``. ``QWindow`` has **no**
+            ``activateWindow()``; that is a ``QWidget`` method. The previous
+            code called it unconditionally, so the ``AttributeError`` fired on
+            every tray click *after* ``show()`` and ``raise_()`` had already
+            succeeded:
+
+                AttributeError: 'PySide6.QtQuick.QQuickWindow' object has no
+                                attribute 'activateWindow'
+
+            Two consequences, both worth naming. The window **did** appear -
+            it just never came to the front, which is indistinguishable from
+            "nothing happened" when it opens behind the window you are looking
+            at. And the log line said *"failed to show settings window"*, which
+            was false; it was the last of three steps that failed, not the show.
+
+            ``requestActivate()`` is the ``QWindow`` spelling, and the
+            difference matters beyond the name: it is a *request* the window
+            manager may decline (Windows refuses it for a process that is not in
+            the foreground), whereas ``activateWindow()`` is imperative. So it is
+            deliberately **not** wrapped in its own try/except - a refusal is not
+            an error, and reporting one would recreate the same misleading line.
+            The fallback keeps a ``QWidget``-based window working if the QML
+            root is ever changed to one.
+            """
+
+            request = getattr(window, "requestActivate", None)
+            if request is not None:
+                request()
+                return
+            activate = getattr(window, "activateWindow", None)
+            if activate is not None:
+                activate()
 
         def _on_tray_quit(self) -> None:
             qapp = getattr(self, "_runtime_qapp", None)
@@ -1076,17 +1214,26 @@ def _load_qt_classes() -> dict:
         )
 
         def _refresh_start_with_windows_status(self) -> None:
-            """Start a background read of the elevated task's state.
+            """Start a background read of the at-logon task's state.
 
             This is no longer a direct read. It used to be a filesystem check
-            on the Startup folder, but the state now lives in the scheduled task
-            ``RemoteMicRC003-Elevated``, and asking Task Scheduler costs ~1.2 s
-            (it spawns ``powershell.exe``). Every caller here runs on the GUI
-            thread, so the query goes to a plain ``threading.Thread`` and the
-            answer returns through ``_autostartStateReady`` - the same
+            on the Startup folder, but the state now lives in a scheduled task,
+            and asking Task Scheduler costs ~1.2 s (it spawns
+            ``powershell.exe``). Every caller here runs on the GUI thread, so
+            the query goes to a plain ``threading.Thread`` and the answer
+            returns through ``_autostartStateReady`` - the same
             marshal-a-background-result-back-via-a-queued-signal shape the
             DiagnosticsController worker uses. Cheap and safe to call any time;
             a call while a query is already in flight is a no-op.
+
+            It reads ``get_autostart_report``, not ``get_state_dict``, since
+            2026-09-20. The row is titled 开机时自动启动 and ``get_state_dict``
+            reports ``RemoteMicRC003-Elevated``, which this build disables on
+            purpose - so the row read "已注册，但当前已关闭" and told the user
+            autostart was off while ``RC003SeamSettings`` was starting the app
+            at every logon. The report answers the row's actual question and
+            carries the frozen task's state as context. One PowerShell
+            invocation still, so the cost is unchanged.
             """
             if self._autostart_query_in_flight:
                 return
@@ -1094,7 +1241,7 @@ def _load_qt_classes() -> dict:
 
             def _run_in_background() -> None:
                 try:
-                    info = elevated_autostart.get_state_dict()
+                    info = elevated_autostart.get_autostart_report()
                 except Exception:  # noqa: BLE001
                     logger.exception("autostart: state query failed")
                     info = None
@@ -1106,9 +1253,13 @@ def _load_qt_classes() -> dict:
         def _emit_autostart_state(self, info) -> None:
             """Emit one autostart result onto the GUI thread. Worker-side.
 
-            ``info`` is ``elevated_autostart.get_state_dict()`` or None when the
-            query failed. Emitting is wrapped because the Qt runtime may already
-            be tearing down by the time a worker finishes.
+            ``info`` is ``elevated_autostart.get_autostart_report()`` or None
+            when the query failed. (It was ``get_state_dict()`` before
+            2026-09-20; the keys this reads - ``status_text``/``is_error``/
+            ``enabled`` - are the same in both, which is why the switch left no
+            trace here and the row went on reporting the wrong task.) Emitting
+            is wrapped because the Qt runtime may already be tearing down by the
+            time a worker finishes.
             """
             if not info:
                 payload = (self._AUTOSTART_UNREADABLE_TEXT, True, None)
@@ -1366,15 +1517,54 @@ def _load_qt_classes() -> dict:
             """
             return _PACKAGE_VERSION
 
-        @Slot()
+        # The two below declare ``@Slot(bool)`` rather than a bare ``@Slot()``.
+        # A bare one registers a ZERO-argument meta-method, so QML's
+        # ``setTrayEnabled(checked)`` was delivered to a Python function that
+        # was handed nothing:
+        #
+        #     TypeError: SettingsController.setClosePanelAfterBoot()
+        #                missing 1 required positional argument: 'value'
+        #
+        # Both switches were therefore dead from the day they shipped - the
+        # click did nothing and the log carried the traceback. The Python-level
+        # tests never saw it because they call the method directly and so never
+        # pass through the meta-object that QML goes through. The contract test
+        # that guards this now lives in tests/test_qt_settings_app.py
+        # (``test_every_controller_call_in_qml_is_registered_to_accept_its_arguments``).
+        @Slot(bool)
         def setTrayEnabled(self, value: bool) -> None:  # noqa: N802 (QML slot)
             self._set_tray_enabled(value)
 
+        # Deliberately left as a bare ``@Slot()`` - i.e. registered with ZERO
+        # arguments, so QML's ``setStartWithWindows(checked)`` cannot reach it
+        # and the switch stays inert. That is not an oversight, and it is not a
+        # one-word fix: arming it is a behaviour change about *boot*, so it has
+        # to be decided rather than typed.
+        #
+        #   * The click WOULD take effect. The settings window runs with
+        #     RunLevel=Highest (the live task's principal is
+        #     ``HighestAvailable``, and the running window's token reports
+        #     ``elevated=True`` - measured 2026-09-19), so Task Scheduler would
+        #     not refuse the write the way an unelevated caller is refused.
+        #   * The task it addresses is ``elevated_autostart.TASK_NAME``, the
+        #     frozen app's ``RemoteMicRC003-Elevated`` - the one the seam
+        #     disabled on purpose. Enabling it puts two logon tasks on the same
+        #     machine, both claiming the single-consumer BLE device, and the
+        #     seam stops coming up after a reboot with nothing obvious to point
+        #     at. That is the exact failure this build exists to remove.
+        #   * Repointing it at the seam's own task does not settle it either:
+        #     that task's action is a source launcher, and
+        #     ``_resolve_autostart_target()`` returns None unless ``sys.frozen``,
+        #     so switching the control off and on again would leave autostart
+        #     permanently off - the app cannot re-register itself.
+        #
+        # tests/test_qt_settings_app.py pins this in
+        # ``test_the_autostart_switch_is_deliberately_unarmed``.
         @Slot()
         def setStartWithWindows(self, value: bool) -> None:  # noqa: N802
             self._set_start_with_windows(value)
 
-        @Slot()
+        @Slot(bool)
         def setClosePanelAfterBoot(self, value: bool) -> None:  # noqa: N802
             self._set_close_after_boot(value)
 
@@ -2677,6 +2867,10 @@ def run_settings_window(*, launched_at_logon: bool = False) -> int:
         controller.stopHotkeyCapture()
         controller.stopKeyDetection()
         controller.stopBridge()
+        # Same reason as the three above, and the same point in the sequence:
+        # the notice channel's QLocalServer is a Qt object, and this is the
+        # last moment it can be closed while the Qt runtime is still alive.
+        controller.stopNoticeServer()
         # XRBM-035: called HERE, synchronously - whether app.exec()
         # returned normally, engine.load() raised, rootObjects() was empty,
         # or anything else in this block raised - and BEFORE this

@@ -275,6 +275,55 @@ Nothing is committed; the tree also still carries the pre-existing uncommitted
 
 ---
 
+### Answers, 2026-09-20
+
+**1 — registered, and disabled.** Measured on this machine
+(`_live/task_states_now.txt`):
+
+```
+RemoteMicRC003-Elevated: state=Disabled triggers=1
+    trigger: MSFT_TaskLogonTrigger enabled=True user=''
+    action : ...\AppData\Local\RemoteMic\RC003\RemoteMicRC003.exe
+```
+
+(The action path is elided at the user-profile prefix, as elsewhere in this
+document — the repo's boundary scan forbids a personal absolute path in a
+committed file. Everything after the prefix is verbatim.)
+
+So it is registered with a live logon trigger and switched off — exactly the
+state the seam put it in. The task that actually fires at logon is a different
+one:
+
+```
+RC003SeamSettings: state=Running triggers=1
+    trigger: MSFT_TaskLogonTrigger enabled=True user='GAMER\absolut'
+    action : ...\.venv\Scripts\pythonw.exe "...\remote-mic-seam\_live\run_settings.py"
+```
+
+(Captured before the repoint, and left as captured. As of 2026-09-20 18:46 the action reads
+`...\remote-mic-seam\runtime\run_settings.py` — only the directory moved, byte-identical file,
+`Set-ScheduledTask -Action`; the trigger line above is unchanged. See `_live/README.md`.)
+
+**2 — settled, and not the way the question assumed.** The General page keeps
+no control at all now. The switch that was there could not act (a bare
+`@Slot()`), and it named `RemoteMicRC003-Elevated` — the task this build
+disables on purpose — so arming it would have put two logon tasks on one
+single-consumer BLE device. It was removed rather than repointed; the row is a
+readout of `RC003SeamSettings` driven by `elevated_autostart.get_autostart_report()`.
+Removing it removed no capability, because the click never reached Python.
+
+**3 — done, and it was the right call.** The `bridgeAutoStart` card was deleted
+(`qml/GeneralPage.qml:199`); the note left in its place records why. The same
+reasoning is what settled question 2.
+
+The related write path (`setStartWithWindows` → `_set_start_with_windows` →
+`elevated_autostart.set_enabled`) is now unreachable from the UI. It was left in
+place rather than deleted: `elevated_autostart` is a legitimate module API with
+its own tests, and removing the controller wrapper is a larger diff than this
+change needed. It is dead, not wrong.
+
+---
+
 ## One process, two processes — **superseded, see the note at the top of this section**
 
 > **Correction (later same day).** This section originally argued that the two-process

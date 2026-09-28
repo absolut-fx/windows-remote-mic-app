@@ -63,6 +63,7 @@ from . import (
     audio_output,
     audio_playback,
     action_executor,
+    advertisement_watcher,
     ble_transport_winrt,
     button_gesture,
     config,
@@ -75,6 +76,7 @@ from . import (
     key_mapping,
     legacy_key_suppressor_windows,
     logging_setup,
+    notice_channel,
     raw_input_windows,
     voice_controller,
     voice_trigger,
@@ -122,6 +124,27 @@ class RC003App:
         # way the decision itself is still VoiceController's - this only
         # carries it, and reports what became of it.
         self._voice_trigger = voice_trigger.build_trigger(self._config["voice_trigger"])
+        # Which transport that turned out to be, said at every start. Every
+        # other single-path condition in this file is logged - the legacy-key
+        # guard, the F5 transform, the HID tap - but the chosen transport was
+        # not, so the one value this whole seam rests on could only be read on
+        # demand, and the moment it gets asked is the moment the mic key has
+        # already stopped working. Both halves are named because they can
+        # disagree: ``voice_trigger`` is what the config file says, ``kind`` is
+        # what ``build_trigger`` actually built.
+        #
+        # ``getattr`` with a default, matching ``delivers_tokens`` below: a
+        # transport that has not declared itself must not stop the app from
+        # starting, so an undeclared one is described by its class name.
+        self._logger.info(
+            "startup: voice trigger transport %s (voice_trigger=%r)",
+            getattr(
+                getattr(self._voice_trigger, "kind", None),
+                "value",
+                type(self._voice_trigger).__name__,
+            ),
+            self._config["voice_trigger"],
+        )
         # The last outcome the transport reported, so a host that stays absent
         # is logged once per transition instead of once per session - 205
         # sessions in one log would make the line useless.
@@ -142,6 +165,10 @@ class RC003App:
         self._voice_legacy_transform_session = False
         self._voice_legacy_transform_emitted = False
         self._legacy_f5_is_down = False
+        # The (mode, hotkey) pair already reported as untransformable, so a dead
+        # right-Alt path is logged once per configuration rather than per press.
+        # See ``_note_legacy_transform_declined``.
+        self._voice_legacy_transform_declined_for = None
         self._ble_session: Optional[ble_transport_winrt.RC003BleSession] = None
         self._hid_listener: Optional[raw_input_windows.RawInputButtonListener] = None
         self._legacy_key_suppressor: Optional[
@@ -163,6 +190,43 @@ class RC003App:
             retry_delay=float(self._config.get("retry_delay", 2.0)),
             max_retry_delay=float(self._config.get("max_retry_delay", 60.0)),
             logger=self._logger,
+            wake=self._build_wake(),
+        )
+
+    def _build_wake(self) -> advertisement_watcher.ScanningWake:
+        """The wake signal that can end a reconnect sleep early.
+
+        Why this exists (measured 2026-09-25): a failed connect attempt costs
+        15.65 s and the sleep after it is 60.017 s, so before this the bridge
+        was blind for up to 62 s after a failure. A remote that woke up in that
+        window was invisible until the sleep expired, and every press in it
+        left no trace in either log - the reported "first few button press, no
+        response, no Voice panel".
+
+        Deliberately additive, and the chain is built that way:
+
+        * ``Rc003AdvertisementWatcher`` filters advertisements through
+          ``identity.matches_rc003_name``, the same predicate the connect path
+          uses, so the two cannot disagree about what an RC003 is.
+        * ``AdvertisementWake`` turns a match into an early return from the
+          sleep, consuming the latch so one wake shortens one sleep.
+        * ``ScanningWake`` runs the scan only while the loop is waiting, and
+          degrades to a plain sleep if the watcher cannot start at all.
+
+        So if this whole chain does nothing - no winrt packages, a radio that
+        refuses, a device that advertises without a name - the bridge still
+        connects on the timer exactly as it does today. The watcher can only
+        make it faster; it can never be the reason a connection fails.
+        """
+
+        loop = asyncio.get_event_loop()
+        wake = advertisement_watcher.AdvertisementWake(loop)
+        watcher = advertisement_watcher.Rc003AdvertisementWatcher(
+            on_advertisement=lambda _name: wake.notify(),
+            logger=self._logger,
+        )
+        return advertisement_watcher.ScanningWake(
+            watcher, wake, logger=self._logger
         )
 
     # -- lifecycle: driven by ConnectionSupervisor -------------------------
@@ -431,6 +495,15 @@ class RC003App:
         except Exception:
             self._logger.exception("cleanup: releasing the voice hotkey failed")
 
+        try:
+            # The ipc transport holds a connection open for the life of the
+            # process, so say BYE before it goes: the host then logs a clean
+            # departure and ends the session at once, instead of having to
+            # infer it from a broken pipe. A no-op for the keyboard transport.
+            self._voice_trigger.close()
+        except Exception:
+            self._logger.exception("cleanup: closing the voice trigger failed")
+
         if self._hid_listener is not None:
             try:
                 self._hid_listener.stop()
@@ -494,11 +567,47 @@ class RC003App:
         self._logger.info("ATVV protocol error, requesting reconnect: %s", exc)
         self._supervisor.request_reconnect()
 
+    #: The HOLD hotkeys the physical right-Alt transform understands. Any other
+    #: chord leaves ``_transform_legacy_voice_key`` returning ``None``: the
+    #: physical F5 is swallowed and nothing is emitted in its place.
+    _LEGACY_VOICE_TRANSFORM_HOTKEYS = frozenset({"ralt", "lctrl+win", "lctrl+lwin"})
+
     def _legacy_voice_transform_enabled(self) -> bool:
         """Whether the selected HOLD preset uses the physical right-Alt path."""
 
-        return self._voice.trigger_mode == key_mapping.VoiceTriggerMode.HOLD and (
-            self._voice_hotkey.serialize() in {"ralt", "lctrl+win", "lctrl+lwin"}
+        return (
+            self._voice.trigger_mode == key_mapping.VoiceTriggerMode.HOLD
+            and self._voice_hotkey.serialize() in self._LEGACY_VOICE_TRANSFORM_HOTKEYS
+        )
+
+    def _note_legacy_transform_declined(self) -> None:
+        """Say once per configuration that a physical F5 edge is going nowhere.
+
+        The RC003's own mic key arrives as a physical F5, and this transform is
+        the only thing that turns it into a right-Alt edge - but only while the
+        HOLD preset is one of :data:`_LEGACY_VOICE_TRANSFORM_HOTKEYS`. Any other
+        chord leaves the path permanently dead, and the silence made that
+        indistinguishable from "the key was never pressed at all". Measured
+        2026-09-19: two live logs carried 221 and 33 ``legacy F5 trigger
+        received`` lines and **zero** right-Alt edges, with nothing anywhere
+        naming the reason - which is how a dead path stayed invisible.
+
+        Logged on a change of configuration rather than per edge. This runs
+        inside the low-level hook, and a day of presses has to stay one line -
+        the same rule the outcome log follows.
+        """
+
+        mode = self._voice.trigger_mode.value
+        hotkey = self._voice_hotkey.serialize()
+        if (mode, hotkey) == self._voice_legacy_transform_declined_for:
+            return
+        self._voice_legacy_transform_declined_for = (mode, hotkey)
+        self._logger.info(
+            "voice physical F5 edge not transformed: %s mode with '%s' is not one "
+            "of the right-Alt presets (%s), so nothing is emitted in its place",
+            mode,
+            hotkey,
+            ", ".join(sorted(self._LEGACY_VOICE_TRANSFORM_HOTKEYS)),
         )
 
     def _emit_legacy_voice_key(
@@ -556,6 +665,10 @@ class RC003App:
         """
 
         if vk_code != 0x74 or not self._legacy_voice_transform_enabled():
+            if vk_code == 0x74:
+                # An F5 edge that is not going to be transformed. Say so, once
+                # per configuration, or the key looks like it was never pressed.
+                self._note_legacy_transform_declined()
             return None
         if is_pressed:
             if (
@@ -1035,12 +1148,28 @@ class RC003App:
             # host-side hook that silently rejects the chord leaves no trace on
             # either side. Measured 2026-09-18: 205 sessions emitted, only 70
             # admissions in the host's log, with no way to tell them apart.
-            self._logger.info(
-                "voice host shortcut sent: %s %s via %s",
-                action.value,
-                "+".join(tokens),
-                result.backend,
-            )
+            #
+            # What was sent depends on the transport, so the chord is named only
+            # by a transport that puts the chord on the wire. The frame transport
+            # sends a kind and a sequence number and the host resolves the hotkey
+            # itself, so naming the tokens there would assert something that never
+            # left this process. The default is `True` so a transport that has not
+            # declared itself is described the old way rather than silently
+            # losing the chord from the log.
+            if getattr(self._voice_trigger, "delivers_tokens", True):
+                self._logger.info(
+                    "voice host shortcut sent: %s %s via %s",
+                    action.value,
+                    "+".join(tokens),
+                    result.backend,
+                )
+            else:
+                self._logger.info(
+                    "voice host shortcut sent: %s via %s - frame, not a chord (%s)",
+                    action.value,
+                    result.backend,
+                    result.detail,
+                )
         elif result.outcome is voice_trigger.TriggerOutcome.UNAVAILABLE:
             # Preserved verbatim: this string predates the seam.
             self._logger.info("voice hotkey action skipped: no usable voice input backend")
@@ -1056,6 +1185,22 @@ class RC003App:
                 result.backend,
                 result.detail,
             )
+            # ...and say it out loud, not only in the log. That is the other half
+            # of the same rule from docs/hook-architecture-recommendation.md: the
+            # log is the durable record, the balloon is what the user actually
+            # sees when they press the mic key and nothing happens. Sharing the
+            # transition gate means one balloon per change of state rather than
+            # one per press.
+            #
+            # `host_absent` only, deliberately. `failed` means something *is*
+            # listening but would not complete the handshake - a version or
+            # configuration problem, logged above with its reason, and a balloon
+            # would make it the first thing a user sees on a misconfigured
+            # install. One more `if` if that turns out to be wrong.
+            if result.outcome is voice_trigger.TriggerOutcome.HOST_ABSENT:
+                notice_channel.send_notice(
+                    notice_channel.KIND_HOST_ABSENT, result.detail
+                )
         self._voice_trigger_last_outcome = result.outcome
         return result.delivered
 

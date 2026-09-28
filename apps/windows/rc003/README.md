@@ -65,7 +65,7 @@ prerelease，发布说明会写清楚它基于哪一次真实 Windows CI 运行�
 
 预发行版的仓库级 tag（例如 `v0.3.0-windows-rc003-candidate.1`）只是发布
 编号，和资产文件名里的内部构建版本号是两回事：当前内部构建版本号固定为
-`0.1.0-candidate`（来自安装器脚本
+`0.1.0-candidate.5`（来自安装器脚本
 `installer/RemoteMicRC003Setup.iss` 的 `AppVersion`）。不要因为
 文件名里的版本号和 tag 不一致就怀疑下载错了文件，具体对应关系以该
 预发行版自己的发布说明为准。
@@ -456,7 +456,7 @@ Windows 版本以正式版发布。首个正式发布：
 - 正式版 `v0.1.0-windows`：<https://github.com/miaomiaozii/windows-remote-mic-app/releases/tag/v0.1.0-windows>
 - 候选版 `v0.1.0-windows-rc003-candidate.1`（历史）：<https://github.com/miaomiaozii/windows-remote-mic-app/releases/tag/v0.1.0-windows-rc003-candidate.1>
 
-正式版资产文件名沿用构建流程的内部版本号 `0.1.0-candidate`（见
+正式版资产文件名沿用构建流程的内部版本号 `0.1.0-candidate.5`（见
 `installer/RemoteMicRC003Setup.iss` 的 `AppVersion`）；Release tag 为
 `v0.1.0-windows`。
 

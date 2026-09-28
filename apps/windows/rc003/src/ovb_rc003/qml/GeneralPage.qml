@@ -96,44 +96,27 @@ Item {
                     anchors.margins: tokens.spacingLarge
                     spacing: tokens.spacingSmall
 
-                    RowLayout {
+                    // No switch here, deliberately (2026-09-20). The row used to
+                    // carry one bound to RemoteMicRC003-Elevated - the task this
+                    // build *disables* so that two logon tasks cannot race for
+                    // the single-consumer BLE device - and its slot was a bare
+                    // ``@Slot()``, so the click never reached Python anyway. A
+                    // control that cannot act, wired to a task that must stay
+                    // off, is not a control: it is a claim. What is left is the
+                    // state readout below, which reports RC003SeamSettings, the
+                    // task that actually starts this app at logon.
+                    Label {
+                        text: qsTr("开机时自动启动")
+                        font.pixelSize: tokens.fontSizeTitle
+                        font.bold: true
+                        color: tokens.textPrimary
                         Layout.fillWidth: true
-                        Label {
-                            text: qsTr("开机时自动启动")
-                            font.pixelSize: tokens.fontSizeTitle
-                            font.bold: true
-                            color: tokens.textPrimary
-                            Layout.fillWidth: true
-                        }
-                        Switch {
-                            id: autostartSwitch
-                            objectName: "startWithWindowsSwitch"
-                            text: ""
-                            // Two-way binding: ``checked`` always tracks
-                            // SettingsController.startWithWindows, even
-                            // after the user clicks (a one-way binding
-                            // gets broken by the imperative assignment
-                            // that Switch performs on click). The
-                            // ``when: !pressed`` guard prevents feedback
-                            // loops while the user is dragging the
-                            // switch - we only re-push the property
-                            // back to the controller when the user is
-                            // not currently interacting with it.
-                            checked: SettingsController.startWithWindows
-                            onCheckedChanged: {
-                                if (checked !== SettingsController.startWithWindows
-                                        && !pressed) {
-                                    SettingsController.setStartWithWindows(checked)
-                                }
-                            }
-                            Accessible.name: qsTr("开机时自动启动")
-                        }
                     }
                     Label {
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
                         text: qsTr(
-                            "启用后注册并开启开机自启动计划任务（RemoteMicRC003-Elevated）：登录时由任务计划程序以管理员权限启动本程序。必须以管理员权限运行，Frida 才能注入 WUDFHost，音量/返回键才可用。"
+                            "由登录计划任务 RC003SeamSettings 提供：登录时以管理员权限启动本程序，Frida 才能注入 WUDFHost，音量/返回键才可用。此项不在此窗口中开关，只显示状态。"
                         )
                         color: tokens.textSecondary
                         font.pixelSize: tokens.fontSizeSmall
@@ -142,6 +125,15 @@ Item {
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
                         text: SettingsController.startWithWindowsStatusText
+                        // Test hook, same convention as trayEnabledSwitch and
+                        // closePanelAfterBootSwitch above. This row was the one
+                        // that reported the WRONG task for a day (it read
+                        // RemoteMicRC003-Elevated while RC003SeamSettings was the
+                        // task that actually fired), and nothing could address it
+                        // by name to check. The geometry probe uses this to prove
+                        // the rendered text is not clipped at the minimum window
+                        // size.
+                        objectName: "autostartStatusLabel"
                         color: SettingsController.startWithWindowsStatusIsError
                             ? tokens.errorColor
                             : tokens.textSecondary

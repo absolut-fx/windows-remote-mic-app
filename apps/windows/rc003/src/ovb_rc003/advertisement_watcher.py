@@ -355,13 +355,48 @@ class AdvertisementWake:
 
 
 class ScanningWake:
-    """A wake that scans **only while the loop is actually waiting**.
+    """A wake that scans for the **whole disconnected period**.
 
     Scanning is not free. An active BLE scan while the link is up competes with
     the ATVV audio stream for the same radio, and it burns power either way. So
-    the scan is bounded by the retry schedule: started when the loop begins
-    waiting, stopped the moment it is about to retry. While connected, the
-    watcher is not running at all.
+    the scan is bounded by the **link**, not by the sleep: ``link_state(False)``
+    starts it before every connect attempt, ``link_state(True)`` stops it the
+    moment one succeeds. While connected, the watcher is not running at all.
+
+    MEASURED DEFECT, 2026-09-27 - the scan used to be bounded by the *sleep*
+    instead (``start()`` before ``await self._wake.sleep(delay)``, ``stop()`` in
+    the ``finally``), which left the whole connect attempt unscanned. That is
+    15.6 s of every 75.6 s cycle - 20.6 % - and it is precisely the window
+    ``AdvertisementWake``'s consume-on-sleep latch was written for:
+
+        "the device advertises while a connect attempt is still running, so by
+         the time the attempt fails and the loop reaches this sleep the signal
+         has already arrived."
+
+    Nothing could ever set that latch, because this wrapper stopped the radio
+    for the attempt. The two halves of the design contradicted each other, and
+    the contradiction is the reported symptom: a press that wakes the remote
+    during an attempt opens an advertisement burst nobody is listening for, so
+    the latch stays unset and the loop waits out the full 60 s backoff.
+
+    Evidence: the 25 reconnect cycles in which this module was actually loaded
+    (bridge log, the ``2026-09-27 15:48`` and ``20:42`` sessions) ran at a 75.6 s
+    cadence and fired the wake signal in 2 of 25 cycles - both times because the
+    press happened to land inside the sleep, i.e. inside the 79.4 % of the cycle
+    that was scanned. Measured by ``_live/analyze_wake_latency.py``.
+
+    Two follow-ups, both measured on 2026-09-27 after the first version of this
+    fix was live:
+
+    * The scan is **restarted** every cycle (see ``sleep``), not merely started.
+      ``start()`` is idempotent and nothing subscribes to the watcher's
+      ``stopped`` event, so a scan the radio aborted would stay dead for the life
+      of the process, silently. The pre-fix per-sleep stop/start was
+      *accidentally* self-healing; dropping it made an abort permanent.
+    * That first version produced **no match at all** over 5 minutes / 7 cycles /
+      one 30 s button press, where the per-cycle restart had matched 2 of 25.
+      Whether the scan had died or the device never advertised could not be told
+      from either log, so ``sleep`` now logs the watcher's counters every cycle.
 
     This is also where the "never a replacement" property is enforced. If the
     watcher cannot start — no winrt packages, a radio that refuses, an adapter
@@ -418,11 +453,30 @@ class ScanningWake:
 
         return self.sleep(delay)
 
-    async def sleep(self, delay: float) -> None:
-        started = False
+    def link_state(self, up: bool) -> None:
+        """Stop scanning while the link is up; resume it while it is down.
+
+        ``ConnectionSupervisor`` calls this with ``False`` immediately before
+        every connect attempt and ``True`` the moment one succeeds, so the scan
+        spans attempt + sleep - the whole disconnected period - and is off
+        before the ATVV stream has to share the radio.
+
+        Optional: a caller that never calls it still gets a working wake, but
+        the scan then runs from the first sleep onward without ever stopping.
+        The supervisor is the only production caller and always reports both
+        edges.
+        """
+
+        if up:
+            # ``Rc003AdvertisementWatcher.stop`` is itself total - it swallows
+            # its own teardown failures - so this cannot raise.
+            self._watcher.stop()
+        else:
+            self._start()
+
+    def _start(self) -> None:
         try:
             self._watcher.start()
-            started = True
         except Exception as exc:  # noqa: BLE001 - a missing wake is not fatal
             if self._logger is not None and not self._unavailable_logged:
                 # Once, not once per retry: a 60 s cadence would otherwise turn
@@ -433,11 +487,57 @@ class ScanningWake:
                     "reconnect timer alone",
                     exc,
                 )
-        try:
-            await self._wake.sleep(delay)
-        finally:
-            if started:
-                self._watcher.stop()
+
+    def _counters(self) -> Optional[tuple[int, int, int]]:
+        """The watcher's cumulative counters, or ``None`` if it has none.
+
+        ``None`` for a bare ``start``/``stop`` double: this class accepts
+        anything with those two methods, and the contract tests inject exactly
+        such a double. Returning ``None`` rather than raising keeps that seam.
+        """
+
+        seen = getattr(self._watcher, "advertisements_seen", None)
+        matched = getattr(self._watcher, "matches_seen", None)
+        fired = getattr(self._watcher, "notifications_fired", None)
+        if seen is None or matched is None or fired is None:
+            return None
+        return (seen, matched, fired)
+
+    async def sleep(self, delay: float) -> None:
+        # Stop, then start: a **fresh** scan every cycle.
+        #
+        # ``Rc003AdvertisementWatcher.start()`` is idempotent and this module
+        # subscribes to no ``stopped`` event, so if the radio aborts the scan
+        # underneath it the wrapper keeps believing it is running and every
+        # later ``start()`` is a no-op -- one abort would kill the wake signal
+        # for the life of the process, silently. The pre-fix code restarted the
+        # scan every cycle and was *accidentally* self-healing; dropping that
+        # restart (2026-09-27) made an abort permanent. Measured: the scan
+        # started once at 21:35:13.275 and matched nothing over the following 5
+        # minutes / 7 cycles / one 30 s button press, where the per-cycle
+        # restart had matched 2 of 25 cycles. Keep the restart.
+        self._watcher.stop()
+        self._start()
+        before = self._counters()
+        await self._wake.sleep(delay)
+        after = self._counters()
+        if self._logger is not None and before is not None and after is not None:
+            # The measurement that was missing. On 2026-09-27 the scan produced
+            # no match for five minutes and *neither log could say whether it had
+            # seen a single advertisement*. These are different bugs and this
+            # line tells them apart:
+            #   advertisements flat   -> the scan is dead (radio aborted it)
+            #   advertisements growing, matches flat -> the filter/name is wrong
+            #   matches growing, notifications flat  -> the edge trigger is stuck
+            self._logger.info(
+                "advertisement scan this wait: advertisements=%+d matches=%+d "
+                "notifications=%+d (cumulative seen=%d matched=%d)",
+                after[0] - before[0],
+                after[1] - before[1],
+                after[2] - before[2],
+                after[0],
+                after[1],
+            )
 
 
 __all__ = [

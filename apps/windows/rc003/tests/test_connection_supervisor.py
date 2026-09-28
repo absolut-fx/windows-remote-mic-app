@@ -638,9 +638,155 @@ class WakeContractTests(unittest.TestCase):
             await scanning(0.01)
 
         _run(scenario())
-        # The scan must be bounded by the wait: started once, stopped once.
+        # A *fresh* scan every wait: stop then start. Not just start - see
+        # ScanningWake.sleep for why an idempotent start is not enough, and why
+        # the pre-fix stop/start was accidentally self-healing.
         self.assertEqual(watcher.starts, 1)
         self.assertEqual(watcher.stops, 1)
+        scanning.link_state(True)
+        self.assertEqual(watcher.stops, 2)
+
+    def test_the_supervisor_reports_the_link_down_before_every_attempt(self):
+        """The scan has to be running *before* the attempt, not only before the
+        sleep, and the supervisor is the only object that spans both halves of
+        a cycle.
+
+        Pre-2026-09-27 there was no such report at all, so the scan was bounded
+        by the sleep and the 15.6 s attempt went unscanned - which is the one
+        window the early-return latch exists for.
+        """
+        edges = []
+
+        async def scenario():
+            class _ReportingWake:
+                # Callable, not just ``sleep``-able: ``run_forever`` ends with
+                # ``await self._wake(delay)``. This suite exists because a real
+                # wake object once lacked ``__call__``.
+                def __call__(self, delay):
+                    return self.sleep(delay)
+
+                async def sleep(self, delay):
+                    await asyncio.sleep(0)
+
+                def link_state(self, up):
+                    edges.append(up)
+
+            async def connect():
+                raise RuntimeError("device asleep")
+
+            async def cleanup():
+                pass
+
+            supervisor = ConnectionSupervisor(
+                connect, cleanup,
+                retry_delay=0.001, max_retry_delay=0.001, wake=_ReportingWake(),
+            )
+            task = asyncio.ensure_future(supervisor.run_forever())
+            for _ in range(200):
+                await asyncio.sleep(0)
+            await supervisor.stop()
+            await task
+
+        _run(scenario())
+        self.assertGreaterEqual(
+            len(edges), 4, "one report per attempt; the loop must keep retrying"
+        )
+        self.assertEqual(
+            set(edges), {False},
+            "a connect that always fails must never report the link up",
+        )
+
+    def test_the_scan_is_running_before_the_attempt_not_after_it(self):
+        """The ordering *is* the fix, and the bridge log is where you see it.
+
+        Pre-fix the live log read ``connection attempt failed`` ->
+        ``advertisement watcher started``: the radio came on only after the
+        attempt was already lost, so a press that woke the remote mid-attempt
+        was missed and the loop then waited out the whole backoff. Post-fix it
+        must read ``advertisement watcher started`` ->
+        ``startup: resolving RC003 identity``.
+
+        This drives the real ``ScanningWake`` and records the interleaving, so
+        it fails on the pre-fix code without needing a radio.
+        """
+        events = []
+
+        class _OrderedWatcher:
+            def start(self):
+                events.append("scan-on")
+
+            def stop(self):
+                events.append("scan-off")
+
+        async def scenario():
+            scanning = advertisement_watcher.ScanningWake(
+                _OrderedWatcher(), advertisement_watcher.AdvertisementWake()
+            )
+
+            async def connect():
+                events.append("connect")
+                raise RuntimeError("device asleep")
+
+            async def cleanup():
+                events.append("cleanup")
+
+            supervisor = ConnectionSupervisor(
+                connect, cleanup,
+                retry_delay=0.001, max_retry_delay=0.001, wake=scanning,
+            )
+            task = asyncio.ensure_future(supervisor.run_forever())
+            for _ in range(100):
+                await asyncio.sleep(0)
+            await supervisor.stop()
+            await task
+
+        _run(scenario())
+        first_connect = events.index("connect")
+        self.assertIn(
+            "scan-on", events[:first_connect],
+            "the radio must be on before the attempt, not only before the sleep "
+            f"- got {events[:first_connect + 1]}",
+        )
+
+    def test_a_broken_link_state_hook_cannot_fail_the_loop(self):
+        """The seam is an addition to the timer, so a hook that throws must not
+        turn a successful connect into `connection attempt failed`."""
+        connects = []
+
+        async def scenario():
+            class _ExplodingWake:
+                def __call__(self, delay):
+                    return self.sleep(delay)
+
+                async def sleep(self, delay):
+                    await asyncio.sleep(0)
+
+                def link_state(self, up):
+                    raise RuntimeError("hook is broken")
+
+            async def connect():
+                connects.append(1)
+
+            async def cleanup():
+                pass
+
+            supervisor = ConnectionSupervisor(
+                connect, cleanup,
+                retry_delay=0.001, max_retry_delay=0.001, wake=_ExplodingWake(),
+            )
+            task = asyncio.ensure_future(supervisor.run_forever())
+            for _ in range(100):
+                await asyncio.sleep(0)
+            await supervisor.stop()
+            await task
+            return supervisor
+
+        supervisor = _run(scenario())
+        self.assertGreaterEqual(len(connects), 1)
+        self.assertIsNone(
+            supervisor.last_error,
+            "a throwing hook must be swallowed, not recorded as a connect failure",
+        )
 
     def test_a_failed_connect_retries_with_the_real_scanning_wake(self):
         """The production failure, reproduced end to end.

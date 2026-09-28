@@ -32,6 +32,10 @@ What we actually verify here:
     tree (source mode) and don't raise on Windows.
   * The icon builder always returns a non-null ``QIcon`` even if
     the SVG file is missing or corrupt.
+  * ``notify(title, body)`` shows a balloon, is safe to call from any
+    thread, and is *queued* rather than direct when it is - which is
+    the property the voice trigger's ``host_absent`` outcome depends
+    on, since that is detected on the Raw Input thread.
 
 Runs under offscreen QPA via ``set_qt_offscreen()``.
 """
@@ -40,6 +44,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import unittest
 from pathlib import Path
 from typing import Callable, List
@@ -73,6 +78,20 @@ class _SignalCollector(QObject):
 
     def slot(self) -> None:
         self.fired.append(None)
+
+
+class _FakeTray:
+    """Stands in for ``QSystemTrayIcon`` and records ``showMessage`` calls.
+
+    A real balloon needs a real shell tray and a real event loop; the thing
+    under test is the *routing*, not the shell.
+    """
+
+    def __init__(self) -> None:
+        self.messages: List[tuple] = []
+
+    def showMessage(self, title, body, icon, msecs) -> None:  # noqa: N802
+        self.messages.append((title, body, icon, msecs))
 
 
 class TrayControllerTests(unittest.TestCase):
@@ -478,6 +497,104 @@ class IconBuilderTests(unittest.TestCase):
         missing = Path("C:/no/such/app-tray.svg")
         result = tray_icon._load_svg_icon(missing, size=32)
         self.assertIsNone(result)
+
+
+class TrayNoticeTests(unittest.TestCase):
+    """The balloon path: ``notify`` must marshal onto the Qt main thread.
+
+    This is the mechanism the voice trigger's ``host_absent`` outcome needs.
+    That outcome is detected on the Raw Input callback thread, and a Qt call
+    from a non-GUI thread is undefined - so routing the balloon through a
+    queued invocation is not a style choice, it is the correctness argument.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _set_qt_offscreen()
+        cls._app = QApplication.instance() or QApplication(sys.argv)
+
+    def setUp(self) -> None:
+        self.controller = tray_icon.TrayController(app_name="Remote Mic (test)")
+        self.tray = _FakeTray()
+        # Injected rather than shown: ``show()`` needs a real shell tray, and
+        # what is under test is the routing, not the shell.
+        self.controller._tray = self.tray  # type: ignore[assignment]
+
+    def tearDown(self) -> None:
+        self.controller.deleteLater()
+        self._app.processEvents()
+
+    def test_a_balloon_reaches_the_tray(self) -> None:
+        self.controller.notify("Host absent", "start VoiceTyper")
+        self.assertEqual(
+            self.tray.messages,
+            [],
+            "the balloon was shown synchronously -- it must be queued",
+        )
+        self._app.processEvents()
+        self.assertEqual(len(self.tray.messages), 1)
+        title, body, _icon, msecs = self.tray.messages[0]
+        self.assertEqual((title, body), ("Host absent", "start VoiceTyper"))
+        self.assertEqual(msecs, tray_icon.NOTICE_DURATION_MS)
+
+    def test_notify_coerces_non_strings(self) -> None:
+        self.controller.notify(None, 42)  # type: ignore[arg-type]
+        self._app.processEvents()
+        self.assertEqual(self.tray.messages[0][:2], ("None", "42"))
+
+    def test_notify_with_no_tray_does_not_raise(self) -> None:
+        self.controller._tray = None  # type: ignore[assignment]
+        self.controller.notify("Host absent", "start VoiceTyper")
+        # Must not raise, and must not invent a balloon with nothing to hang it
+        # on. The caller logs as well, and the log is the durable record.
+        self._app.processEvents()
+        self.assertEqual(self.tray.messages, [])
+
+    def test_a_cross_thread_notify_is_queued_not_direct(self) -> None:
+        """The property that makes this callable from the Raw Input thread.
+
+        If ``notify`` ever showed the balloon directly instead of queuing, it
+        would already exist at the first assertion - i.e. a Qt call made from a
+        non-GUI thread, which is exactly the bug this guards.
+        """
+        worker = threading.Thread(
+            target=lambda: self.controller.notify("Host absent", "start VoiceTyper")
+        )
+        worker.start()
+        worker.join()
+        self.assertEqual(
+            self.tray.messages,
+            [],
+            "the balloon ran on the emitting thread -- that is a Qt call from "
+            "a non-GUI thread",
+        )
+        self._app.processEvents()
+        self.assertEqual(
+            len(self.tray.messages), 1, "the queued notice never reached the tray"
+        )
+
+    def test_a_failing_tray_does_not_propagate(self) -> None:
+        class _Exploding:
+            def showMessage(self, *_args, **_kwargs):
+                raise RuntimeError("the shell went away")
+
+        self.controller._tray = _Exploding()  # type: ignore[assignment]
+        # A balloon is a convenience; losing it must never take down the path
+        # that noticed the absence.
+        self.controller.notify("Host absent", "start VoiceTyper")
+        self._app.processEvents()
+
+    def test_the_balloon_path_adds_no_signal(self) -> None:
+        """Guard the design decision, not just the behaviour.
+
+        Marshalling is a queued invocation, deliberately *not* a signal wired
+        to this class's own slot. ``test_qt_settings_app``'s orphaned-slot
+        guard requires every ``TrayController`` signal to be connected by the
+        parent, and a signal connected only to itself is exactly the
+        "looks like a feature, behaves like a no-op" shape it exists to reject.
+        If someone re-adds one, that guard goes red; this test records why.
+        """
+        self.assertNotIn("notice_requested", dir(tray_icon.TrayController))
 
 
 if __name__ == "__main__":

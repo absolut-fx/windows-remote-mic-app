@@ -57,7 +57,7 @@ import sys
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import Q_ARG, QMetaObject, QObject, Qt, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -374,6 +374,11 @@ _LABEL_ABOUT = "About"
 _LABEL_EXIT = "Exit"
 
 
+#: How long a notice balloon stays up. Long enough to be read, short enough not
+#: to sit on screen - the durable record is the log line that accompanies it.
+NOTICE_DURATION_MS = 10_000
+
+
 class TrayController(QObject):
     """Owns the QSystemTrayIcon and its context menu.
 
@@ -398,6 +403,12 @@ class TrayController(QObject):
       raise_(); window.activateWindow()``.
     - ``quit_requested`` - user chose Exit from the tray menu. The
       parent should call ``QApplication.instance().quit()``.
+
+    Both are *outbound*: the parent connects them. The balloon path is
+    deliberately **not** a third signal - see :meth:`notify`, which marshals
+    with a queued method invocation instead, because a signal connected only to
+    this class's own slot is the "looks like a feature, behaves like a no-op"
+    shape ``test_qt_settings_app``'s orphaned-slot guard exists to catch.
     """
 
     show_window_requested = Signal()
@@ -420,6 +431,74 @@ class TrayController(QObject):
         self._about_action: Optional[QAction] = None
         self._quit_action: Optional[QAction] = None
         self._window_visible = True
+
+    # ------------------------------------------------------------------
+    # Notices
+    # ------------------------------------------------------------------
+
+    def notify(self, title: str, body: str) -> None:
+        """Ask for a balloon message. **Safe to call from any thread.**
+
+        The queued invocation *is* the marshalling step, and that is the whole
+        reason this method exists rather than callers reaching for ``_tray``.
+        This object lives on the Qt main thread, so
+        ``invokeMethod(..., QueuedConnection)`` posts the call to that thread's
+        event loop and the slot runs there. Calling
+        ``QSystemTrayIcon.showMessage`` directly from, say, the Raw Input
+        callback would be a Qt call from a non-GUI thread - undefined in Qt,
+        and in practice either a silent no-op or a crash.
+
+        The intended first caller is the voice trigger's ``host_absent``
+        outcome, which *is* detected on the Raw Input thread. See
+        ``docs/hook-architecture-recommendation.md``: "when the IPC target is
+        absent, say so (tray notification + log), instead of firing keys into
+        the void".
+
+        Deliberately **not** throttled here: only the caller knows what counts
+        as a repeated event. The voice trigger throttles on an outcome
+        *transition*, so a day of presses against an absent host is one balloon
+        rather than hundreds.
+        """
+
+        queued = QMetaObject.invokeMethod(
+            self,
+            "_on_notice_requested",
+            Qt.ConnectionType.QueuedConnection,
+            Q_ARG(str, str(title)),
+            Q_ARG(str, str(body)),
+        )
+        if not queued:
+            # Fail *loudly*. `invokeMethod` returns False when it cannot find a
+            # matching slot, and a notice that vanishes without a trace is
+            # precisely the failure this change exists to remove - the old
+            # transport's whole defect was that a dropped keystroke left no
+            # evidence anywhere.
+            logger.warning(
+                "tray notice could not be queued (no matching slot): %s", title
+            )
+
+    @Slot(str, str)
+    def _on_notice_requested(self, title: str, body: str) -> None:
+        """Qt-main-thread slot: actually show the balloon."""
+        if self._tray is None:
+            # No tray icon: disabled by config, or the host has none. Not an
+            # error - the caller logs as well, and the log is the durable
+            # record; the balloon is the convenience.
+            logger.debug("tray notice dropped (no tray icon): %s", title)
+            return
+        try:
+            # Ask for the class rather than reading the module global: the
+            # global is only bound once ``_ensure_qtwidgets`` has run, and this
+            # keeps the slot correct even if a test injects a tray directly.
+            _menu_cls, sti = _ensure_qtwidgets()
+            self._tray.showMessage(
+                title,
+                body,
+                sti.MessageIcon.Information,
+                NOTICE_DURATION_MS,
+            )
+        except Exception as exc:  # noqa: BLE001 - a balloon must never be fatal
+            logger.debug("tray notice failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Lifecycle

@@ -116,6 +116,20 @@ class ConnectionSupervisor:
         # existing test passes this parameter's default. See the module
         # docstring - this is an addition to the timer, never a replacement.
         self._wake = wake
+        # Optional companion to ``wake``: called with ``False`` immediately
+        # before every connect attempt and ``True`` the moment one succeeds.
+        #
+        # A wake that scans needs it, because the window a press is lost in is
+        # not only the sleep - it is also the attempt, and the supervisor is the
+        # only object that spans both halves of a cycle. Measured 2026-09-27: a
+        # press during the 15.6 s attempt wakes the device and opens an
+        # advertisement burst nothing is listening for, so the burst is missed,
+        # the early-return latch is never set, and the loop then waits out the
+        # whole 60 s backoff. See ``advertisement_watcher.ScanningWake``.
+        #
+        # Resolved once, here, so ``run_forever`` does no attribute sniffing in
+        # its hot path. Absent -> exactly the pre-2026-09-27 behaviour.
+        self._link_state_hook = getattr(wake, "link_state", None)
         # Captured at construction time (must happen on the loop that will
         # run run_forever()/stop()) so request_reconnect() can safely hop
         # back onto it from any other thread - see module docstring.
@@ -148,15 +162,42 @@ class ConnectionSupervisor:
 
         self._loop.call_soon_threadsafe(self._disconnect_event.set)
 
+    def _notify_link_state(self, up: bool) -> None:
+        """Tell the wake object whether the link is up. Never raises.
+
+        Same rule as the wake seam itself: this is an addition to the timer and
+        can never be the reason a connection fails. A hook that throws must not
+        turn a successful connect into a "connection attempt failed" - that
+        would be the seam causing the failure it exists to avoid.
+        """
+
+        hook = self._link_state_hook
+        if hook is None:
+            return
+        try:
+            hook(up)
+        except Exception as exc:  # noqa: BLE001 - see docstring
+            if self._logger is not None:
+                self._logger.info(
+                    "wake link-state hook failed (ignored): %s", exc
+                )
+
     async def run_forever(self) -> None:
         while not self._stopping:
             self.attempt_count += 1
             self._disconnect_event.clear()
             connected = False
+            # Before the attempt, not only before the sleep: an attempt that
+            # starts while the device is asleep is the window the early-return
+            # latch exists for, so the scan has to be running for it.
+            self._notify_link_state(False)
             try:
                 self.last_error = None
                 await self._connect()
                 connected = True
+                # The link is up: whatever was scanning can stop now, before the
+                # ATVV stream has to share the radio.
+                self._notify_link_state(True)
                 await self._disconnect_event.wait()
             except asyncio.CancelledError:
                 raise

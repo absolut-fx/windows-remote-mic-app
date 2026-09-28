@@ -820,6 +820,132 @@ class SettingsControllerTests(unittest.TestCase):
 
 
 @unittest.skipUnless(_HAS_PYSIDE6, _SKIP_REASON)
+class TrayShowWindowTests(unittest.TestCase):
+    """The slot behind the tray icon's "open" item.
+
+    ``test_tray_icon.py`` proves the icon *emits* ``show_window_requested``; the
+    handler that receives it had no test at all, which is how it stayed broken.
+    It called ``window.activateWindow()`` unconditionally - and
+    ``_runtime_window`` is ``QQmlApplicationEngine.rootObjects()[0]`` for a
+    ``Window``-rooted ``main.qml``, i.e. a ``QQuickWindow``, which has no such
+    method:
+
+        AttributeError: 'PySide6.QtQuick.QQuickWindow' object has no attribute
+                        'activateWindow'
+
+    ``show()`` and ``raise_()`` had already succeeded when that raised, so the
+    window did appear - it just never came to the front, which is
+    indistinguishable from "nothing happened" when it opens behind the window
+    you are already looking at. The log line blamed the show.
+
+    This matters more than a cosmetic annoyance because of the boot path:
+    ``close_panel_after_boot`` hides the window at logon, and clicking the tray
+    icon is the only documented way back (the QML explanation says so). Both
+    window kinds are pinned here, so a future change of QML root cannot silently
+    break the other one.
+    """
+
+    def setUp(self):
+        classes = qt_settings_app._load_qt_classes()
+        self.Model = classes["ButtonMappingModel"]
+        self.Controller = classes["SettingsController"]
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._env_patch = mock.patch.dict(
+            os.environ, {"LOCALAPPDATA": self._tmpdir.name}
+        )
+        self._env_patch.start()
+
+    def tearDown(self):
+        self._env_patch.stop()
+        self._tmpdir.cleanup()
+
+    def _make_controller(self):
+        return self.Controller(self.Model(), launched_at_logon=False)
+
+    class _QuickLikeWindow:
+        """A ``QQuickWindow``: has ``requestActivate()``, has NO
+        ``activateWindow()``. The absence is the whole point - a fake that
+        quietly provided both would let the bug back in."""
+
+        def __init__(self):
+            self.calls = []
+
+        def show(self):
+            self.calls.append("show")
+
+        def raise_(self):
+            self.calls.append("raise_")
+
+        def requestActivate(self):
+            self.calls.append("requestActivate")
+
+    class _WidgetLikeWindow:
+        """A ``QWidget``: the other way round."""
+
+        def __init__(self):
+            self.calls = []
+
+        def show(self):
+            self.calls.append("show")
+
+        def raise_(self):
+            self.calls.append("raise_")
+
+        def activateWindow(self):
+            self.calls.append("activateWindow")
+
+    def test_a_quick_window_is_shown_raised_and_activated(self):
+        controller = self._make_controller()
+        window = self._QuickLikeWindow()
+        controller._runtime_window = window
+
+        with mock.patch.object(qt_settings_app.logger, "exception") as logged:
+            controller._on_tray_show_window()
+
+        self.assertEqual(
+            window.calls,
+            ["show", "raise_", "requestActivate"],
+            "the tray click did not show+raise+activate a QQuickWindow",
+        )
+        logged.assert_not_called()
+
+    def test_a_widget_window_still_goes_through_activate_window(self):
+        # The control: the fallback has to keep working, so that changing the
+        # QML root to a QWidget-based window cannot break the tray item the
+        # other way round.
+        controller = self._make_controller()
+        window = self._WidgetLikeWindow()
+        controller._runtime_window = window
+
+        with mock.patch.object(qt_settings_app.logger, "exception") as logged:
+            controller._on_tray_show_window()
+
+        self.assertEqual(
+            window.calls, ["show", "raise_", "activateWindow"]
+        )
+        logged.assert_not_called()
+
+    def test_a_window_that_cannot_be_activated_still_gets_shown(self):
+        # The failure this replaces: the exception fired *after* show(), so the
+        # window appeared while the log said the show had failed. Whatever
+        # happens with activation, the show and the raise must have run.
+        controller = self._make_controller()
+        window = self._QuickLikeWindow()
+        controller._runtime_window = window
+
+        controller._on_tray_show_window()
+
+        self.assertEqual(window.calls[:2], ["show", "raise_"])
+
+    def test_no_window_is_not_an_error(self):
+        controller = self._make_controller()
+        # No _runtime_window attribute at all - must return quietly.
+        with mock.patch.object(qt_settings_app.logger, "exception") as logged:
+            controller._on_tray_show_window()
+        logged.assert_not_called()
+
+
+@unittest.skipUnless(_HAS_PYSIDE6, _SKIP_REASON)
 class SettingsControllerUntestedSurfaceRegressionTests(unittest.TestCase):
     """The corners of SettingsController the rest of this file never reaches:
     the bridge-handle liveness property, the background autostart status read,
@@ -908,7 +1034,7 @@ class SettingsControllerUntestedSurfaceRegressionTests(unittest.TestCase):
         release = threading.Event()
         calls = []
 
-        def blocking_get_state_dict():
+        def blocking_get_autostart_report():
             calls.append(1)
             started.set()
             release.wait(5.0)
@@ -916,8 +1042,8 @@ class SettingsControllerUntestedSurfaceRegressionTests(unittest.TestCase):
 
         with mock.patch.object(
             qt_settings_app.elevated_autostart,
-            "get_state_dict",
-            side_effect=blocking_get_state_dict,
+            "get_autostart_report",
+            side_effect=blocking_get_autostart_report,
         ):
             controller._refresh_start_with_windows_status()
             self.assertTrue(started.wait(5.0), "the first refresh never started")
@@ -936,13 +1062,17 @@ class SettingsControllerUntestedSurfaceRegressionTests(unittest.TestCase):
             len(calls), 1, "a second Task Scheduler query was started"
         )
 
-    def test_status_refresh_keeps_the_switch_put_when_the_state_is_unreadable(self):
+    def test_status_refresh_keeps_the_state_put_when_it_is_unreadable(self):
         """Never invent a state we could not observe.
 
-        When the query fails there is no ``enabled`` answer, and the switch must
+        When the query fails there is no ``enabled`` answer, and the mirror must
         stay exactly where it was - only the status line reports the failure.
-        Flipping it to False would tell the user autostart is off when we simply
-        do not know, and the next save would then write that guess to disk.
+        Flipping it to False would record autostart as off when we simply do not
+        know, and the next save would then write that guess to disk.
+
+        Still worth keeping now that the row has no switch: the value is no
+        longer *clickable*, but it is still a claim about the machine, and a
+        claim we could not observe is the one thing it must not make.
         """
 
         controller = self._make_controller()
@@ -950,7 +1080,7 @@ class SettingsControllerUntestedSurfaceRegressionTests(unittest.TestCase):
 
         with mock.patch.object(
             qt_settings_app.elevated_autostart,
-            "get_state_dict",
+            "get_autostart_report",
             side_effect=RuntimeError("Task Scheduler is unreachable"),
         ):
             # assertLogs also swallows the traceback the worker logs, so the
@@ -964,7 +1094,7 @@ class SettingsControllerUntestedSurfaceRegressionTests(unittest.TestCase):
 
         self.assertTrue(
             controller.startWithWindows,
-            "the switch was moved on a state that could not be read",
+            "the state was moved on a value that could not be read",
         )
         self.assertTrue(controller.startWithWindowsStatusIsError)
         self.assertTrue(controller.startWithWindowsStatusText)
@@ -1002,9 +1132,9 @@ class SettingsControllerUntestedSurfaceRegressionTests(unittest.TestCase):
         controller = self._make_controller()
         with mock.patch.object(
             qt_settings_app.elevated_autostart,
-            "get_state_dict",
+            "get_autostart_report",
             return_value={
-                "status_text": "开机自启动已启用。",
+                "status_text": "开机自启动已就绪：登录时由计划任务 RC003SeamSettings 启动本程序。",
                 "is_error": False,
                 "enabled": True,
             },
@@ -1722,11 +1852,32 @@ engine.load(QUrl.fromLocalFile(str(qml_dir / "main.qml")))
 print("STAGE:loaded", file=sys.stderr, flush=True)
 
 root_objects = engine.rootObjects()
+
+
+def _walk(obj):
+    yield obj
+    for child in obj.children():
+        yield from _walk(child)
+
+
+# The 开机时自动启动 row must hold no control. ``test_the_autostart_row_offers_no_switch``
+# asserts that by reading ``GeneralPage.qml`` as TEXT, which cannot tell a live
+# object from a comment or a string literal. This observes the instantiated tree
+# instead, which is what the user actually gets: a Switch the row once carried
+# had ``objectName: "startWithWindowsSwitch"``, and that name must exist nowhere
+# in the loaded window.
+_autostart_switch_objects = [
+    o.objectName()
+    for o in _walk(root_objects[0])
+    if o.objectName() == "startWithWindowsSwitch"
+] if root_objects else None
+
 result = {
     "root_count": len(root_objects),
     "warnings": [w.toString() for w in warnings],
     "width": root_objects[0].property("width") if root_objects else None,
     "height": root_objects[0].property("height") if root_objects else None,
+    "autostart_switch_objects": _autostart_switch_objects,
 }
 
 # XRBM-035: the real fast-close gate this probe exists to be - calls the
@@ -1855,6 +2006,17 @@ class OffscreenQmlLoadTests(unittest.TestCase):
         )
         self.assertGreater(data["width"], 0)
         self.assertGreater(data["height"], 0)
+
+        # The same claim as ``test_the_autostart_row_offers_no_switch``, but
+        # observed on the loaded object tree rather than on GeneralPage.qml's
+        # text. Both are kept: the text check also pins that QML never calls
+        # ``setStartWithWindows``, and this one cannot be satisfied by deleting
+        # a line that was only ever a comment.
+        self.assertEqual(
+            data["autostart_switch_objects"],
+            [],
+            "the loaded window still contains the autostart switch object",
+        )
 
     def test_dji_device_page_hides_rc003_mapping_and_shows_dji_controls(self):
         import json
@@ -2159,6 +2321,71 @@ def _qml_controller_members() -> set:
     return members
 
 
+def _qml_controller_calls() -> dict:
+    """``SettingsController.<name>(...)`` -> the most arguments QML passes it.
+
+    ``_qml_controller_members`` above answers "is this member named by the
+    QML"; this answers the next question, which is the one that was missing:
+    "can QML actually call it with the arguments it passes".
+
+    A bare ``SettingsController.foo`` is a property read and passes nothing, so
+    only a name followed by ``(`` counts. Argument counting is bracket-depth
+    aware, so ``setActionTextAt(rows[i], model.action)`` counts two and not
+    three, and ``()`` counts zero. Commas inside a string literal would be
+    miscounted; no shipped QML call has one.
+    """
+
+    calls: dict = {}
+    for source in _qml_sources().values():
+        text = _strip_qml_comments(source)
+        for match in _QML_CONTROLLER_MEMBER.finditer(text):
+            name = match.group(1)
+            index = match.end()
+            while index < len(text) and text[index].isspace():
+                index += 1
+            if index >= len(text) or text[index] != "(":
+                continue
+            depth = 0
+            commas = 0
+            empty = True
+            while index < len(text):
+                char = text[index]
+                if char in "([{":
+                    depth += 1
+                elif char in ")]}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif depth == 1:
+                    if char == ",":
+                        commas += 1
+                    elif not char.isspace():
+                        empty = False
+                index += 1
+            arity = 0 if empty else commas + 1
+            calls[name] = max(calls.get(name, 0), arity)
+    return calls
+
+
+def _registered_arity(controller_class) -> dict:
+    """name -> the largest argument count Qt is registered to accept for it.
+
+    Read off the meta-object rather than the ``@Slot`` decorator: the decorator
+    keeps its declaration in an opaque PySide capsule (``func._slots``), and the
+    meta-object is what QML actually calls anyway.
+    """
+
+    meta = controller_class.staticMetaObject
+    out: dict = {}
+    for i in range(meta.methodCount()):
+        signature = bytes(meta.method(i).methodSignature()).decode("ascii", "replace")
+        name, _, rest = signature.partition("(")
+        inner = rest.rstrip(")").strip()
+        count = 0 if not inner else len(inner.split(","))
+        out[name] = max(out.get(name, 0), count)
+    return out
+
+
 def _qml_token_members() -> set:
     members: set = set()
     for name, source in _qml_sources().items():
@@ -2170,6 +2397,53 @@ def _qml_token_members() -> set:
 
 def _qt_settings_source() -> str:
     return Path(qt_settings_app.__file__).read_text(encoding="utf-8")
+
+
+def _elevated_autostart_calls(source: str, within: str = None) -> list:
+    """Every ``elevated_autostart.<name>(...)`` **call** in ``source``, in order.
+
+    Parsed rather than grepped on purpose: a docstring or comment that mentions
+    ``elevated_autostart.get_autostart_report()`` is not a call, and a test that
+    counts substrings cannot tell the two apart. It broke exactly that way on
+    2026-09-20, when a docstring gained the function's name and the "exactly
+    one" assertion went red for prose.
+
+    ``within`` restricts the walk to the body of that function, which is what
+    makes it possible to assert about the *read* path without also asserting
+    about the deliberately-retained (and now unreachable) write path - the two
+    call different functions on purpose, and a module-wide count cannot express
+    that. The scope must be found exactly once, so a future duplicate definition
+    is an error rather than a silently narrower search.
+    """
+
+    tree = ast.parse(source)
+    if within is None:
+        nodes = list(ast.walk(tree))
+    else:
+        scopes = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == within
+        ]
+        if len(scopes) != 1:
+            raise AssertionError(
+                f"expected exactly one {within!r} definition, found {len(scopes)}"
+            )
+        nodes = list(ast.walk(scopes[0]))
+
+    found = []
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "elevated_autostart"
+        ):
+            found.append(func.attr)
+    return found
 
 
 def _pump_until(predicate, timeout: float = 5.0) -> bool:
@@ -2384,6 +2658,148 @@ class QmlControllerContractTests(unittest.TestCase):
             [],
             "QML binds SettingsController members the controller never "
             f"declares - blank controls and silent no-ops: {missing}",
+        )
+
+    #: QML calls the controller must NOT yet be registered to accept, each with
+    #: the reason it is excluded. An entry here records a decision that was
+    #: taken, not a gap that was tolerated.
+    #:
+    #: **Empty since 2026-09-20**, and it should stay empty. It held
+    #: ``setStartWithWindows`` while the autostart row carried a switch that was
+    #: dead (bare ``@Slot()``) and wired to the frozen task this build disables.
+    #: The row is now a readout with no control at all, so there is no call left
+    #: to exempt - see ``test_the_autostart_row_offers_no_switch``. A new entry
+    #: here means a QML control has been wired to a slot that cannot receive its
+    #: arguments, which is a defect, not a decision.
+    _DELIBERATELY_UNREACHABLE_CALLS: dict = {}
+
+    def test_every_controller_call_in_qml_is_registered_to_accept_its_arguments(
+        self,
+    ):
+        """Naming a member is not enough - QML has to be able to *call* it.
+
+        The test above checks the member exists, and it was green throughout the
+        whole time every switch in the settings window was dead. A bare
+        ``@Slot()`` registers a ZERO-argument meta-method, so
+
+            onCheckedChanged: SettingsController.setClosePanelAfterBoot(checked)
+
+        arrived at a Python function that was handed nothing:
+
+            TypeError: SettingsController.setClosePanelAfterBoot()
+                       missing 1 required positional argument: 'value'
+
+        The member existed, so nothing failed; the switch simply did nothing and
+        the traceback went to a log nobody reads. This compares the argument
+        count QML passes against the argument count Qt is registered to accept.
+        """
+
+        Controller = qt_settings_app._load_qt_classes()["SettingsController"]
+        registered = _registered_arity(Controller)
+        calls = _qml_controller_calls()
+        self.assertTrue(calls, "no SettingsController calls found in the QML")
+
+        problems = []
+        for name, passed in sorted(calls.items()):
+            if name in self._DELIBERATELY_UNREACHABLE_CALLS:
+                continue
+            accepted = registered.get(name)
+            if accepted is None:
+                continue  # not a registered member at all; the test above owns it
+            if accepted < passed:
+                problems.append(
+                    f"{name}: QML passes {passed} argument(s), Qt accepts "
+                    f"{accepted}"
+                )
+        self.assertEqual(
+            problems,
+            [],
+            "QML calls these controller methods with more arguments than Qt is "
+            f"registered to deliver - the call raises TypeError and the control "
+            f"silently does nothing: {problems}",
+        )
+
+    def test_the_autostart_row_offers_no_switch(self):
+        """The row reports; it does not control. Pinned 2026-09-20.
+
+        The switch that used to sit here was dead (a bare ``@Slot()``, so QML's
+        ``setStartWithWindows(checked)`` reached a function handed nothing)
+        **and** wired to ``RemoteMicRC003-Elevated`` - the frozen task this
+        build disables so two logon tasks cannot race for the single-consumer
+        BLE device. So it could not act, and the thing it named had to stay off.
+        Worse, its status line reported only that task, so the row read
+        "已注册，但当前已关闭" and told the user autostart was off while
+        ``RC003SeamSettings`` was starting the app at every logon.
+
+        The row is now a readout of the task that actually fires. Both halves
+        are asserted, because either alone is satisfiable by the wrong change:
+        QML must not call ``setStartWithWindows``, **and** the slot must stay
+        zero-arity so that re-adding the call cannot silently arm it.
+        """
+
+        self.assertNotIn(
+            "setStartWithWindows",
+            _qml_controller_calls(),
+            "QML calls setStartWithWindows again - the autostart row has grown a "
+            "control that can re-enable the frozen app's logon task",
+        )
+        self.assertNotIn(
+            "startWithWindowsSwitch",
+            _strip_qml_comments(_qml_sources()["GeneralPage.qml"]),
+            "the autostart row has a Switch again; a control that cannot act is "
+            "a claim, not a control",
+        )
+        Controller = qt_settings_app._load_qt_classes()["SettingsController"]
+        self.assertEqual(
+            _registered_arity(Controller).get("setStartWithWindows"),
+            0,
+            "setStartWithWindows became callable from QML; leaving it "
+            "zero-arity is what keeps a re-added call inert rather than "
+            "dangerous",
+        )
+
+    def test_the_autostart_row_reads_the_task_that_actually_fires(self):
+        """The row must report ``SEAM_TASK_NAME``, not the disabled frozen task.
+
+        ``get_autostart_report`` is the whole fix; the QML side of it is the
+        test above. This asserts the wiring, because swapping the call back to
+        ``get_state_dict`` would leave every other test green while restoring
+        the lie - ``get_state_dict`` is still a correct function about the task
+        it names.
+
+        Counted on the **AST**, not on the source text. The first version of
+        this test did ``source.count("elevated_autostart.get_autostart_report()")
+        == 1``, which broke the moment a *docstring* mentioned the function by
+        name - a docstring is not a call, and a test that cannot tell them apart
+        is testing the prose. Walking ``ast.Call`` nodes counts what actually
+        runs.
+
+        Scoped to ``_refresh_start_with_windows_status``. A module-wide count
+        cannot express this invariant, because the *write* path
+        (``_set_start_with_windows``) still calls ``get_state_dict`` on purpose:
+        it reports the frozen task's ``enabled`` flag, and it is retained-but-
+        unreachable since the row no longer offers a control. Asserting the two
+        paths apart is the point.
+        """
+
+        source = _qt_settings_source()
+
+        refresh_calls = _elevated_autostart_calls(
+            source, within="_refresh_start_with_windows_status"
+        )
+        self.assertEqual(
+            refresh_calls,
+            ["get_autostart_report"],
+            "the status refresh must read the seam task's report and nothing "
+            f"else; got {refresh_calls}",
+        )
+
+        # ...and the report is still the only thing that feeds the row, so a
+        # second display path cannot be introduced quietly.
+        self.assertEqual(
+            _elevated_autostart_calls(source).count("get_autostart_report"),
+            1,
+            "expected exactly one report call in the module - the display path",
         )
 
     def test_every_token_named_by_qml_is_declared_in_tokens_qml(self):

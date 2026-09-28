@@ -79,6 +79,164 @@ class QueryStateTests(unittest.TestCase):
         self.assertIn("Get-ScheduledTask", runner.calls[0][0])
 
 
+class AutostartReportTests(unittest.TestCase):
+    """``get_autostart_report`` - what the 开机时自动启动 row must say.
+
+    The row reported ``TASK_NAME`` alone, which this build disables on purpose,
+    so it read DISABLED and told the user autostart was off while the seam's own
+    logon task was running. These tests pin the two facts the row now carries
+    and, just as importantly, pin the *failure* modes of the combined read.
+    """
+
+    @staticmethod
+    def _reply(seam: str, frozen: str) -> str:
+        """The labelled two-line reply ``_query_states`` parses."""
+
+        return f"{ea.SEAM_TASK_NAME}={seam}\r\n{ea.TASK_NAME}={frozen}\r\n"
+
+    def test_reads_both_tasks_in_one_invocation(self):
+        """One PowerShell spawn, not two.
+
+        ``get_state_dict``'s docstring records why this module prefers a single
+        call per refresh; doubling the spawn cost to ~2.4 s of a background
+        thread for a status line would undo that.
+        """
+
+        runner = _RecordingRunner(self._reply("READY", "DISABLED"))
+        ea.get_autostart_report(runner=runner)
+        self.assertEqual(len(runner.calls), 1, "more than one PowerShell spawn")
+        self.assertEqual(runner.operations, ["query_states"])
+        script = runner.calls[0][0]
+        self.assertIn(ea.SEAM_TASK_NAME, script)
+        self.assertIn(ea.TASK_NAME, script)
+
+    def test_the_seam_task_decides_whether_it_starts_at_logon(self):
+        report = ea.get_autostart_report(
+            runner=_RecordingRunner(self._reply("READY", "DISABLED"))
+        )
+        self.assertTrue(report["enabled"])
+        self.assertFalse(report["is_error"])
+        self.assertEqual(report["seam_state"], "READY")
+        self.assertEqual(report["frozen_state"], "DISABLED")
+        self.assertIn(ea.SEAM_TASK_NAME, report["status_text"])
+        self.assertIn(ea.TASK_NAME, report["status_text"])
+
+    def test_a_disabled_seam_task_is_an_error(self):
+        """The exact case the old row got wrong: the frozen task is in its
+        expected state, the seam task is off, and autostart really is broken.
+
+        ``registered`` stays True - a disabled task is registered, it just will
+        not fire - so the row can tell "switched off" from "never installed".
+        """
+
+        report = ea.get_autostart_report(
+            runner=_RecordingRunner(self._reply("DISABLED", "DISABLED"))
+        )
+        self.assertFalse(report["enabled"])
+        self.assertTrue(report["is_error"])
+        self.assertTrue(report["registered"])
+
+    def test_an_enabled_frozen_task_is_flagged(self):
+        """Two logon tasks on one single-consumer BLE device is a live fault.
+
+        This is the branch that makes the context line worth carrying at all -
+        without it the frozen task's state would be decoration.
+        """
+
+        report = ea.get_autostart_report(
+            runner=_RecordingRunner(self._reply("READY", "READY"))
+        )
+        self.assertTrue(report["enabled"])
+        self.assertTrue(report["is_error"], "an enabled frozen task must be flagged")
+        self.assertIn("争抢", report["status_text"])
+
+    def test_a_missing_seam_task_is_an_error_not_a_silent_pass(self):
+        report = ea.get_autostart_report(
+            runner=_RecordingRunner(self._reply("ABSENT", "DISABLED"))
+        )
+        self.assertFalse(report["enabled"])
+        self.assertTrue(report["is_error"])
+        self.assertFalse(report["registered"])
+
+    def test_an_unlabelled_reply_is_unknown_for_both(self):
+        """The label is the guard against a shifted read.
+
+        A reply in the old bare form (or any reply we cannot label) must yield
+        UNKNOWN for both tasks, so the row says it cannot tell rather than
+        inventing a healthy state. Without this, swapping the labelled script
+        back to two bare lines would go unnoticed.
+        """
+
+        for reply in ("READY\r\nDISABLED\r\n", "", "READY\r\n"):
+            with self.subTest(reply=reply):
+                report = ea.get_autostart_report(runner=_RecordingRunner(reply))
+                self.assertEqual(report["seam_state"], "UNKNOWN")
+                self.assertEqual(report["frozen_state"], "UNKNOWN")
+                self.assertFalse(report["enabled"])
+                self.assertTrue(report["is_error"])
+
+    def test_a_partial_reply_unknowns_only_the_missing_task(self):
+        """The two tasks fail independently - the label makes that possible."""
+
+        report = ea.get_autostart_report(
+            runner=_RecordingRunner(f"{ea.SEAM_TASK_NAME}=READY\r\n")
+        )
+        self.assertEqual(report["seam_state"], "READY")
+        self.assertEqual(report["frozen_state"], "UNKNOWN")
+        self.assertTrue(report["enabled"])
+        self.assertFalse(
+            report["is_error"],
+            "an unreadable *context* line must not colour the whole row red",
+        )
+
+    def test_runner_failure_is_unknown_for_both(self):
+        report = ea.get_autostart_report(
+            runner=_RecordingRunner(raises=OSError("powershell not found"))
+        )
+        self.assertEqual(report["seam_state"], "UNKNOWN")
+        self.assertFalse(report["enabled"])
+        self.assertTrue(report["is_error"])
+
+    def test_powershell_chatter_does_not_shift_the_pair(self):
+        """The reason the output is labelled rather than positional.
+
+        ``QueryStateTests`` has a case for PowerShell emitting a warning before
+        the value, and ``query_state`` copes by taking the last line. Two
+        positional lines cannot be read that way - a warning would shift the
+        pair and report the frozen task's state as the seam task's. A label
+        cannot shift.
+        """
+
+        reply = (
+            "WARNING: something\r\n"
+            f"{ea.SEAM_TASK_NAME}=RUNNING\r\n"
+            f"{ea.TASK_NAME}=DISABLED\r\n"
+        )
+        report = ea.get_autostart_report(runner=_RecordingRunner(reply))
+        self.assertEqual(report["seam_state"], "RUNNING")
+        self.assertEqual(report["frozen_state"], "DISABLED")
+        self.assertTrue(report["enabled"])
+
+    def test_the_report_and_the_old_query_disagree_about_the_frozen_task(self):
+        """Keeps the reason this function exists executable.
+
+        On a healthy install the two functions return opposite ``enabled``
+        values, because they are answering different questions. If a future edit
+        points the row back at ``get_state_dict``, this is the assertion that
+        explains what breaks - and
+        ``test_the_autostart_row_reads_the_task_that_actually_fires`` in
+        ``test_qt_settings_app`` is the one that fails.
+        """
+
+        report = ea.get_autostart_report(
+            runner=_RecordingRunner(self._reply("READY", "DISABLED"))
+        )
+        # The old query reads one bare value, so it is fed one.
+        old = ea.get_state_dict(runner=_RecordingRunner("DISABLED"))
+        self.assertTrue(report["enabled"])
+        self.assertFalse(old["enabled"])
+
+
 class PredicateTests(unittest.TestCase):
     def test_is_registered(self):
         self.assertFalse(ea.is_registered(runner=_RecordingRunner("ABSENT")))

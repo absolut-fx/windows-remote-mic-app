@@ -1,9 +1,174 @@
 # Changelog — Remote Mic RC003 (Windows)
 
-内部构建版本号固定在 `installer/RemoteMicRC003Setup.iss` 的 `AppVersion`
-（当前 `0.1.0-candidate`），仓库级 tag 只作为发布编号，两者对应关系以每条
+内部构建版本号来自 `installer/RemoteMicRC003Setup.iss` 的 `AppVersion`
+（当前 `0.1.0-candidate.5`），仓库级 tag 只作为发布编号，两者对应关系以每条
 发布说明为准。正式版 tag 格式：`v<内部版本>-windows`；候选版为
-`v<内部版本>-windows-rc003-candidate.<序号>`。
+`v<内部版本>-windows-rc003-candidate.<序号>`。候选序号通常只在 tag 里，但
+**本地构建没有 tag**，序号就无处可放 —— 于是直接写进内部版本号，好让新旧两个
+构建在文件名上就能分辨。见下方 `[Unreleased]` 的第一条。
+
+## [Unreleased]
+
+**内部构建版本号：`0.1.0-candidate.5`**（上一版 `0.1.0-candidate`）。这是一次**本地构建**：
+没有发布、没有 tag，也**没有安装** —— 现有的 `0.1.0-candidate` 安装保持原样，新构建只落在
+`dist\RemoteMicRC003\`，并排放在旁边。构建步骤与实测状态见仓库外的 `_live/README.md`。
+
+输入缝（input seam）的桥接侧：麦克风键的决策不再只能是合成按键，也可以作为消息走本地
+命名管道。设计说明与全部实测证据在仓库外的 `docs/input-seam.md`，此处只记录对使用者与
+维护者可见的变化。
+
+### 新增
+
+- **`voice_trigger` 传输选择**：新增 `voice_trigger` 配置项（`keyboard` / `ipc`，**默认
+  `keyboard`**），已有安装的行为不变。`ipc` 把按下/释放作为消息发给 VoiceTyper，于是
+  “主机当时是否在线”成为一个日志字段，而不再只能是沉默。动机是实测出来的
+  2026-09-18：205 次桥接会话发出和弦，主机只接收 70 次，两边日志都无法说出另外 135 次
+  去了哪里。
+- **`ipc` 永不回退成合成按键**：主机不在、握手失败、管道中途断开，都只上报结果。静默回退
+  会重新制造这条缝要消除的那个缺陷——一次打进空气、日志里没有任何痕迹的按键。
+
+### 修复
+
+- **投递日志对 `ipc` 说了假话**：`voice host shortcut sent: key_up ralt+f5 via ipc` 里那个
+  和弦从未上线——`IpcTrigger.notify` 只发送 kind 与 `seq`，热键由主机自己解析。现在两种
+  传输各自声明 `delivers_tokens`，`ipc` 行改为
+  `voice host shortcut sent: key_up via ipc - frame, not a chord (seq=3)`。
+- **启动日志从不说当前传输是哪一个**：`voice_trigger` 决定麦克风键走合成按键还是走命名
+  管道，而这条缝依赖的正是这个值。它此前只能靠按一次键来确认，而会去问这个问题的时候，
+  麦克风键往往已经不出声了。`app.py` 现在每次启动都打印一行，两个半边都写出来——`kind`
+  是 `build_trigger` 实际构造的传输，`voice_trigger=` 是配置文件里的值——因为二者可能不
+  一致：`0.1.0-candidate` 安装的 `config.json` 里根本没有这个键，生效的是 `keyboard`
+  这个兜底值。
+- **设置窗口里两个开关从来没生效过**：`setTrayEnabled` 与 `setClosePanelAfterBoot` 声明成
+  裸 `@Slot()`，即注册为零参数的元方法，于是 QML 的
+  `SettingsController.setClosePanelAfterBoot(checked)` 交给了一个什么都收不到的 Python
+  函数：
+
+  ```
+  TypeError: SettingsController.setClosePanelAfterBoot()
+             missing 1 required positional argument: 'value'
+  ```
+
+  托盘开关与“开机启动后自动关闭设置窗口”开关因此从上线起就是死的——点击无效，只往日志
+  里写一条 traceback。两者都改为 `@Slot(bool)`。原有的 Python 层测试看不见这个问题，
+  因为它们直接调用方法、从不经过 QML 所走的元对象；新增的契约测试改为比较“QML 传几个
+  参数”与“Qt 注册成收几个参数”。
+- **托盘图标点开设置窗口时，窗口不会浮到最前**：`_on_tray_show_window` 无条件调用
+  `window.activateWindow()`，而 `_runtime_window` 是
+  `QQmlApplicationEngine.rootObjects()[0]`——`main.qml` 的根是 `Window`，所以它是
+  `QQuickWindow`，也就是 `QWindow`；`activateWindow()` 是 **QWidget** 的方法，`QWindow` 上
+  根本不存在（PySide6 6.11.2 实测：`QQuickWindow.requestActivate=True`、
+  `activateWindow=False`）。因此每次点击托盘都抛：
+
+  ```
+  AttributeError: 'PySide6.QtQuick.QQuickWindow' object has no attribute 'activateWindow'
+  ```
+
+  关键在于**抛出时 `show()` 与 `raise_()` 已经成功**：窗口确实出现了，只是没有浮到最前——
+  当它开在你正在看的窗口后面时，这与“什么都没发生”无法区分。而日志行写的是
+  `tray: failed to show settings window`，把失败归给了 show，那句话是错的。现在按窗口种类
+  选择：有 `requestActivate()` 就用它（`QWindow` 的写法，注意它是**请求**，窗口管理器可以
+  拒绝，所以不单独包 try/except——被拒绝不是错误），否则退回 `activateWindow()`。
+
+  这条路径重要，是因为开机链路依赖它：`close_panel_after_boot` 会在登录后把窗口隐藏到托盘，
+  而点击托盘图标是 QML 里写明的唯一回去的路。此前 `test_tray_icon.py` 只验证了图标会
+  **发出** `show_window_requested`，接收它的那个槽从来没有测试——测试停在了出问题的那一层
+  之前。
+
+- **“开机时自动启动”这一行在说反话，而且它上面那个开关是死的**：这一行标题是开机自启动，
+  但状态行读的是 `elevated_autostart.get_state_dict()`，它只报告
+  `RemoteMicRC003-Elevated`——正是本构建特意禁用的那个任务（两个登录任务会争抢同一个单
+  消费者 BLE 设备）。所以在正常运行的机器上，这一行显示的是：
+
+  ```
+  已注册，但当前已关闭。开启后下次登录会以管理员权限自动启动。
+  ```
+
+  也就是**开机自启是关的**，而同一时刻 `RC003SeamSettings` 正在每次登录时把本程序拉起来
+  （实测 `Running`，1 个登录触发器，用户 `GAMER\absolut`）。一行标题为“开机时自动启动”的
+  状态，却在开机这件事上笃定地说错，比没有这一行更糟。
+
+  它上面那个开关同样是死的（裸 `@Slot()`，QML 的 `setStartWithWindows(checked)` 交给了一个
+  什么都收不到的函数），而且指向的正是那个必须保持禁用的任务：点击既到不了 Python，它指向
+  的任务也不该被打开。**删除它没有移除任何能力**——删除之前它也什么都做不了。之前把它留着
+  并写进“已知问题”，是把它当成一个待决策项；它不是决策，是一个可修的缺陷。
+
+  现在这一行只读、无控件，由新增的 `get_autostart_report()` 驱动：主状态取自
+  `RC003SeamSettings`，旧任务的状态作为上下文；旧任务若被启用则按**错误**上报——那是活故障
+  （两个登录任务、一个设备），不是外观差异。两个任务在**一次** PowerShell 调用里读完，且
+  解析的是**带标签**的输出（`RC003SeamSettings=READY`），不是两行裸值：`query_state` 取的是
+  最后一行，对一个任务是对的，对两个任务会静默错位，而 PowerShell 可能在值之前输出警告行。
+  `get_state_dict()` 与它背后的写入路径保持原样未动——那是关于旧任务的正确函数，只是它回答
+  的不是这一行的问题。钉住它的是 `test_the_autostart_row_offers_no_switch` 与
+  `test_the_autostart_row_reads_the_task_that_actually_fires`，另有 10 条测试覆盖新报告，
+  含“回复没有标签”与“只回来一半”两种降级为 UNKNOWN 的情形。全套 **1322 条、0 红、9 跳过**
+  （`OK`）。
+
+  三处验证方式在这一轮被**加强**，因为原先的写法只能证明“文本里没有这个词”：
+
+  - `test_the_autostart_row_reads_the_task_that_actually_fires` 改为走 **AST** 统计
+    `elevated_autostart.<name>(...)` 的**调用**，并把范围限定在
+    `_refresh_start_with_windows_status` 内。原先的 `source.count(...) == 1` 数的是字符串，
+    所以一个**文档字符串**提到这个函数名就会让它变红——测试的是散文而不是代码。限定范围也是
+    必需的：模块级的计数无法区分读路径与刻意保留（且已不可达）的写路径，两者调用的正是不同的
+    函数。
+  - 离屏加载探针 `_QML_LOAD_PROBE_SCRIPT` 现在会遍历**已实例化的对象树**并报告名为
+    `startWithWindowsSwitch` 的对象，
+    `test_main_qml_loads_with_zero_warnings_and_a_reasonable_window_size` 断言该列表为空。
+    原来只有一条读 `GeneralPage.qml` **文本**的断言，而文本无法区分一个真实控件与一行注释。
+  - `_emit_autostart_state` 的文档字符串还写着 `get_state_dict()`（现在收到的是
+    `get_autostart_report()`）。两者的键相同，这正是当初切换函数时这里毫无痕迹、而这一行继续
+    报错任务的原因。
+- **`_PipeClient` 的文档字符串承诺了一件实测做不到的事**：它写着写入“落进那个缓冲区就返回，
+  即使监听端正忙”，理由是主机输入缓冲区有 64 KiB 而一帧只有几十字节。这对**正常情况**成立，
+  写成无条件就不成立。实测（对端占满缓冲后不再读取）：写入先吸收 2666 帧，随后在
+  65543/65536 字节未消化时阻塞 **1478.6 ms**，5 次 5 中；而 `send` 既没有传 overlapped
+  结构也没有超时，所以那次停顿是无界的。
+
+  真正让它不可达的是**调用图**，不是传输层：`notify` 只有一个调用点、本模块内没有循环、
+  ping 帧定义了但从不发送、该按键按名字排除在自动重复之外——即约 1333 次按下才会遇到一个
+  永不读取的对端。文档字符串现在把这一点写成**条件**而不是保证：加一个心跳、失败重试、或
+  恢复自动重复条目，都会让满缓冲变得可达，而这三者都不会碰到这个文件，也不会让任何测试
+  变红。
+- **重连等待期间对设备视而不见，于是「它醒过来了」这件事无人知晓**：`ConnectionSupervisor`
+  在两次尝试之间只是 `sleep`，期间**没有任何东西观察设备**。实测 2026-09-25：一次失败尝试
+  耗时 **15.65 s**（两次 GATT 超时），其后的睡眠是 **60.017 s**（正好是 `max_retry_delay`），
+  于是桥接在 `13:29:10.366`–`13:30:12.940` 之间**失明 62 s**，这期间按下的每一次键在两边
+  日志里都**没有留下任何痕迹**——这正是使用者报的「前几次按键没有反应，也不出 Voice 面板」。
+
+  新增 `advertisement_watcher.py`：订阅 `BluetoothLEAdvertisementWatcher`，遥控器重新广播时
+  提前结束睡眠。四点刻意如此，每一点都对应一种写错的方式：
+
+  - **过滤用 `identity.matches_rc003_name`**，与连接路径**同一个判断**。两份拷贝迟早会各说
+    各话，而那时的症状是「watcher 为某个设备报警、连接路径却拒绝它」。
+  - **扫描用 `ACTIVE`**：名字通常在 scan response 里，`PASSIVE` 不索取它——名字过滤会静默
+    匹配不到任何东西，而这与「设备在睡觉」在日志上完全一样。
+  - **唤醒是边沿触发的**：刚醒来的设备是**连发**广播，逐条转发会让每一条都缩短一次睡眠，
+    指数退避恰好在无线电最连不上的时候被打穿。只有静默 `5 s` 后的**第一条**匹配才转发，
+    于是一次醒来最多缩短一次睡眠。
+  - **扫描只在等待期间运行**（`ScanningWake`）：链路已建立时不动无线电，免得与 ATVV 音频流
+    抢同一个适配器。
+
+  **它是加法，不是替代。** watcher 起不来时（没有 winrt 包、无线电拒绝、设备广播不带名字）
+  `ScanningWake` 退化为普通 `sleep`，连接仍完全由原来的定时器负责——最坏情况就是今天的行为，
+  这也是它能不靠硬件验证就落地的原因。测试在 `tests/test_advertisement_watcher.py`（24 项）
+  与 `test_connection_supervisor.py` 新增的 2 项，全部不依赖无线电。
+- **两个预算守卫都比它们守的东西小，于是守卫本身变成了故障**：`tests/test_qt_lifecycle_cleanup.py`
+  用 300 s 的子进程超时跑一遍完整套件（带递归哨兵，不会无限嵌套），CI 的
+  `windows-rc003-ci.yml` 给「Run test suite」这一步的预算是 10 分钟。实测 2026-09-25：单次
+  套件 **322.9 s / 1350 项**，而这一步要跑约 **646 s**——因为它包含的那个测试会把整套**再跑
+  一遍**（两次都是 322.9 s，正好对上）。于是 CI 的 10 分钟会在同一个 step 里那句
+  `ResourceWarning:` 子串检查**执行之前**就取消这一步，把一道**内容闸门**变成一次超时。
+  子进程预算改为 600 s，步骤预算改为 15 分钟。
+
+  两处改的都只是**预算**，不是闸门本身：真正的闸门是 CI 里对 `"ResourceWarning:"`、
+  `"unclosed event loop"`、`"unclosed <socket.socket"` 的子串匹配，放宽超时不会削弱它。
+  而且预算小于被守对象时，失败形态是 **timeout**——粗看与它要抓的那条警告无法区分。
+
+  **根因不在这两处，而在套件变慢了**：`test_voice_trigger.py`、`test_app_wiring.py`、
+  `test_qt_settings_app.py`、`test_elevated_autostart.py`、`test_tray_icon.py` 五个模块合计
+  **322 项 / 198 s**（约 0.61 s 一项，像是真实等待而非纯逻辑），占了整个套件六成。调预算只是
+  让闸门重新可达；把这段时间降下来是另一件事，且属于这五个模块的改动范围。
 
 ## [0.1.0] — 2026-07-31
 

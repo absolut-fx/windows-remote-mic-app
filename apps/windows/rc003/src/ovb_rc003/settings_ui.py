@@ -545,6 +545,40 @@ def describe_close_after_boot_policy(
     )
 
 
+# Wording contract, same as ``describe_launch_result``'s above: say what was
+# actually observed and nothing more. The ipc transport measured that *nothing
+# was listening on the pipe*; it did **not** observe VoiceTyper crashing, and
+# it cannot see the RC003 at all - so neither of those may appear here. Kept
+# beside the body text below because a balloon whose title and body disagree
+# is worse than no balloon.
+HOST_ABSENT_TITLE = "遥控器按键没有送达"
+
+
+def describe_host_absence(detail: str = "") -> str:
+    """One tray-balloon body for ``TriggerOutcome.HOST_ABSENT``.
+
+    Reached only through ``notice_channel``: the bridge process detects the
+    absence, the settings window owns the tray, and this is the text that
+    crosses between them. Pure and Qt-free on purpose - the balloon is shown
+    once per outcome transition, so a wrong string here is a wrong string the
+    user cannot scroll back to check against a log file.
+
+    ``detail`` is the transport's own string, e.g. ``no listener on
+    \\\\.\\pipe\\voicetyper-rc003``. Appended verbatim rather than parsed: it
+    names the pipe, which is the single fact that makes a mismatch between the
+    two halves diagnosable at a glance.
+    """
+
+    body = (
+        "VoiceTyper 主机没有在监听，本次按键被丢弃了。"
+        "请确认 VoiceTyper 已启动；桥接与 RC003 本身仍在运行。"
+    )
+    detail = (detail or "").strip()
+    if not detail:
+        return body
+    return f"{body}（{detail}）"
+
+
 def main(*, launched_at_logon: bool = False) -> None:
     """Launches the Qt Quick/QML settings window (XRBM-030). Imports
     ``qt_settings_app`` lazily so importing THIS module (e.g. from

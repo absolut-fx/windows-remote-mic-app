@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -65,6 +66,25 @@ logger = logging.getLogger(__name__)
 # an existing registration keeps working and there is never more than one task
 # competing for the device.
 TASK_NAME = "RemoteMicRC003-Elevated"
+
+# The task that actually starts this build at logon.
+#
+# Added 2026-09-20, and it is the reason the settings row had to change. The
+# seam disabled ``TASK_NAME`` on purpose - two logon tasks would race for a
+# single-consumer BLE device - and moved the logon trigger onto a task of its
+# own. So for this build the honest answer to "does it start at boot?" is
+# ``SEAM_TASK_NAME``'s state, and ``TASK_NAME``'s state is only context.
+#
+# Reading it is not optional. Before this existed the settings row reported
+# ``TASK_NAME`` alone, which on a working install reads DISABLED - so the
+# window told the user autostart was **off** at the exact moment the logon task
+# was running. A status line that is confidently wrong about the one thing the
+# user asked is worse than no status line.
+#
+# Reading a task needs no privilege (measured: unelevated ``Get-ScheduledTask``
+# and ``Export-ScheduledTask`` both succeed). *Writing* one does - see
+# ``probe_repoint_elevation`` in ``_live/``.
+SEAM_TASK_NAME = "RC003SeamSettings"
 
 # The one argument the scheduled task's action passes. It exists because a
 # logon start and a user double-click are otherwise byte-for-byte identical
@@ -89,6 +109,12 @@ _POWERSHELL_TIMEOUT_S = 30.0
 _STATE_ABSENT = "ABSENT"
 _STATE_DISABLED = "DISABLED"
 _STATE_UNKNOWN = "UNKNOWN"
+# The two states that mean "registered and will fire". They were literals in
+# ``set_enabled`` and only became constants on 2026-09-20, when
+# ``get_autostart_report`` needed them too - two spellings of the same pair in
+# one module is how a third one gets invented later.
+_STATE_READY = "READY"
+_STATE_RUNNING = "RUNNING"
 
 # Exit code PowerShell returns when the caller lacks the rights to register a
 # task for another user / with a highest-privilege principal.
@@ -201,16 +227,22 @@ def _looks_like_access_denied(text: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def query_state(*, runner: PowerShellRunner = _default_runner) -> str:
-    """Return the task's raw state as an upper-case token.
+def query_task_state(
+    task_name: str, *, runner: PowerShellRunner = _default_runner
+) -> str:
+    """Return any task's raw state as an upper-case token.
 
     One of ``ABSENT``, ``DISABLED``, ``READY``, ``RUNNING``, or ``UNKNOWN``.
     Never raises - any failure is reported as ``UNKNOWN`` so callers can treat
     "could not tell" differently from "definitely not registered".
+
+    Split out of ``query_state`` on 2026-09-20 so the settings row can read
+    ``SEAM_TASK_NAME`` as well as ``TASK_NAME``. The script is identical; only
+    the name is a parameter. It stays a *read*: nothing here needs elevation.
     """
 
     script = (
-        f"$t = Get-ScheduledTask -TaskName '{_ps_quote(TASK_NAME)}' "
+        f"$t = Get-ScheduledTask -TaskName '{_ps_quote(task_name)}' "
         f"-ErrorAction SilentlyContinue; "
         f"if ($null -eq $t) {{ 'ABSENT' }} "
         f"else {{ $t.State.ToString().ToUpperInvariant() }}"
@@ -225,6 +257,12 @@ def query_state(*, runner: PowerShellRunner = _default_runner) -> str:
         return _STATE_UNKNOWN
     value = token[-1].strip().upper()
     return value or _STATE_UNKNOWN
+
+
+def query_state(*, runner: PowerShellRunner = _default_runner) -> str:
+    """``query_task_state`` for ``TASK_NAME``. Unchanged contract."""
+
+    return query_task_state(TASK_NAME, runner=runner)
 
 
 def is_registered(*, runner: PowerShellRunner = _default_runner) -> bool:
@@ -279,6 +317,133 @@ def get_state_dict(*, runner: PowerShellRunner = _default_runner) -> dict:
         "state": state,
         "status_text": status_text,
         "is_error": is_error,
+    }
+
+
+#: The two tasks the settings row has to describe, in the order the combined
+#: query returns them.
+_AUTOSTART_TASKS = (SEAM_TASK_NAME, TASK_NAME)
+
+#: ``<task name>=<STATE>`` - the labelled line ``_query_states`` parses. The
+#: name is matched against ``_AUTOSTART_TASKS`` rather than trusted, so a task
+#: name containing ``=`` (legal in Windows) cannot smuggle a second pair.
+_STATE_LINE = re.compile(r"^(?P<name>[^=]+)=(?P<state>[A-Z_]+)$")
+
+
+def _query_states(*, runner: PowerShellRunner = _default_runner) -> dict:
+    """Read both tasks' states in ONE PowerShell invocation, keyed by name.
+
+    Two invocations would cost ~2.4 s of a background thread instead of ~1.2 s,
+    and ``get_state_dict``'s docstring already records why this module prefers
+    one call per refresh.
+
+    The output is **labelled** (``RC003SeamSettings=READY``) rather than two
+    bare lines, and that is not decoration. ``query_state`` takes the *last*
+    line, which is right for one task and silently wrong for two - PowerShell
+    can emit a warning before the value (``QueryStateTests`` has a case for
+    exactly that), so a positional read would hand back the frozen task's state
+    as the seam task's. A label cannot shift. A task with no line is reported
+    ``UNKNOWN``, so a short read degrades to "cannot tell" rather than to a
+    guess.
+    """
+
+    names = ", ".join(f"'{_ps_quote(n)}'" for n in _AUTOSTART_TASKS)
+    script = (
+        f"foreach ($n in @({names})) {{ "
+        f"$t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue; "
+        f'if ($null -eq $t) {{ "$n=ABSENT" }} '
+        f'else {{ "$n=" + $t.State.ToString().ToUpperInvariant() }} }}'
+    )
+    try:
+        raw = runner(script, "query_states")
+    except OSError as exc:
+        logger.info("elevated_autostart: query_states failed: %s", exc)
+        raw = ""
+    found: dict = {}
+    for line in (raw or "").splitlines():
+        match = _STATE_LINE.match(line.strip())
+        if match and match["name"].strip() in _AUTOSTART_TASKS:
+            found[match["name"].strip()] = match["state"]
+    missing = [name for name in _AUTOSTART_TASKS if name not in found]
+    if missing:
+        logger.info(
+            "elevated_autostart: no state line for %s - reporting UNKNOWN",
+            ", ".join(missing),
+        )
+    return {name: found.get(name, _STATE_UNKNOWN) for name in _AUTOSTART_TASKS}
+
+
+def get_autostart_report(*, runner: PowerShellRunner = _default_runner) -> dict:
+    """What the settings row should say, which is not what it used to say.
+
+    The row is titled 开机时自动启动 ("start at boot") and it used to report
+    ``TASK_NAME`` alone. On this build that task is **deliberately disabled** -
+    the seam moved the logon trigger to ``SEAM_TASK_NAME`` so two logon tasks
+    would not race for a single-consumer BLE device - so the row read DISABLED
+    and told the user autostart was off while the logon task was running. It was
+    confidently wrong about the one thing it exists to answer.
+
+    So this returns two facts, not one:
+
+    * **primary** - will this build start at logon? That is the seam task.
+    * **context** - the frozen task's state, with the reason it must stay
+      disabled. Reported as an **error** when it is not disabled, because an
+      enabled frozen task is a live misconfiguration (two logon tasks, one
+      device), not a cosmetic difference.
+
+    Keys match ``get_state_dict`` so the existing emit/apply plumbing in
+    ``qt_settings_app`` needs no change; ``enabled`` now means "the task that
+    fires at logon is enabled", which is the meaning the row always needed.
+    """
+
+    states = _query_states(runner=runner)
+    seam_state = states[SEAM_TASK_NAME]
+    frozen_state = states[TASK_NAME]
+
+    if seam_state == _STATE_UNKNOWN:
+        primary = "无法读取开机自启动状态（计划任务 RC003SeamSettings）。"
+    elif seam_state == _STATE_ABSENT:
+        primary = (
+            "开机自启动未注册：找不到计划任务 RC003SeamSettings，"
+            "重启后不会自动启动。"
+        )
+    elif seam_state == _STATE_DISABLED:
+        primary = (
+            "开机自启动已关闭：计划任务 RC003SeamSettings 已停用，"
+            "重启后不会自动启动。"
+        )
+    else:
+        primary = "开机自启动已就绪：登录时由计划任务 RC003SeamSettings 启动本程序。"
+
+    frozen_is_error = False
+    if frozen_state == _STATE_UNKNOWN:
+        context = "无法读取出厂任务 RemoteMicRC003-Elevated 的状态。"
+    elif frozen_state == _STATE_ABSENT:
+        context = "出厂任务 RemoteMicRC003-Elevated 未注册。"
+    elif frozen_state == _STATE_DISABLED:
+        context = (
+            "出厂任务 RemoteMicRC003-Elevated 已停用（符合预期：两个登录任务会争抢"
+            "同一个 BLE 设备）。"
+        )
+    else:
+        context = (
+            "注意：出厂任务 RemoteMicRC003-Elevated 处于启用状态，"
+            "会与上述任务争抢同一个 BLE 设备。"
+        )
+        frozen_is_error = True
+
+    seam_fires = seam_state in (_STATE_READY, _STATE_RUNNING)
+    return {
+        "registered": seam_state not in (_STATE_ABSENT, _STATE_UNKNOWN),
+        "enabled": seam_fires,
+        "state": seam_state,
+        "status_text": primary + "\n" + context,
+        # Error colour for "will not start at logon" *or* "the frozen task is
+        # back on". Spelled out rather than chained, because `a != x and b != y
+        # or c` parses correctly and reads like a mistake.
+        "is_error": (not seam_fires) or frozen_is_error,
+        "seam_state": seam_state,
+        "frozen_state": frozen_state,
     }
 
 

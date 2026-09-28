@@ -425,25 +425,124 @@ class _RecordingWake:
 
 
 class ScanningWakeTests(unittest.TestCase):
-    """The scan is bounded by the retry schedule, and a missing wake is never
-    fatal - both are what keep this an addition to the timer rather than a
+    """The scan is bounded by the *link*, not by the wait, and a missing wake is
+    never fatal - both are what keep this an addition to the timer rather than a
     dependency on it."""
 
-    def test_the_scan_runs_only_while_the_loop_is_waiting(self):
+    def test_the_scan_is_fresh_every_cycle_and_running_across_the_attempt(self):
+        """Two properties, both load-bearing.
+
+        * **Fresh**: ``sleep`` restarts the scan every cycle. ``start()`` alone is
+          a no-op when the wrapper already believes it is running, and nothing
+          subscribes to the watcher's ``stopped`` event, so a scan the radio
+          aborted would stay dead for the life of the process, silently. The
+          pre-fix per-sleep stop/start was accidentally self-healing.
+        * **Running across the attempt**: the scan must outlive the sleep,
+          because the connect attempt that follows is the window the
+          early-return latch exists for.
+
+        Fails on the pre-2026-09-27 code, where ``sleep`` stopped the watcher in
+        its ``finally``: ``running`` was False entering the next attempt.
+        """
+
         async def scenario():
             watcher, created, _ = _make_watcher()
             inner = _RecordingWake()
             scanning = ScanningWake(watcher, inner)
-            await scanning.sleep(0.01)
-            return created[0], inner, watcher
+            scanning.link_state(False)      # before attempt #1
+            await scanning.sleep(0.01)      # the sleep that followed it
+            scanning.link_state(False)      # before attempt #2
+            # ``_make_watcher``'s factory mints a NEW fake per ``start()``, so
+            # ``len(created)`` is the count of fresh scans and the per-fake call
+            # counts only ever reach 1. Measure the property, not a fake's tally.
+            mid = (
+                len(created),                            # fresh scans created
+                sum(f.stop_calls for f in created),      # old scans stopped
+                watcher.running,
+            )
+            scanning.link_state(True)       # attempt #2 succeeded
+            return created, inner, watcher, mid
 
-        fake, inner, watcher = _run(scenario())
-        self.assertEqual(fake.start_calls, 1)
-        self.assertEqual(fake.stop_calls, 1)
+        created, inner, watcher, mid = _run(scenario())
         self.assertEqual(inner.calls, 1)
-        # Stopped again after the wait, so an established link is not sharing
-        # the radio with an active scan.
+        self.assertEqual(
+            mid, (2, 1, True),
+            "a fresh scan must be created for every cycle, and it must still be "
+            "running when the next attempt begins",
+        )
+        # One stop for the restart, one for the link coming up.
+        self.assertEqual(sum(f.stop_calls for f in created), 2)
         self.assertFalse(watcher.running)
+
+    def test_a_never_reported_link_still_restarts_every_cycle(self):
+        """``link_state`` is optional, so a caller that never reports it must
+        still get a self-healing scan rather than one that can silently die.
+
+        Guards the other direction of the same regression: if someone drops the
+        restart to "start only once", this and the test above go red together.
+        """
+
+        async def scenario():
+            watcher, created, _ = _make_watcher()
+            scanning = ScanningWake(watcher, _RecordingWake())
+            await scanning.sleep(0.01)
+            await scanning.sleep(0.01)
+            return created, watcher
+
+        created, watcher = _run(scenario())
+        self.assertEqual(len(created), 2, "one fresh scan per cycle")
+        # One stop, not two: the first wait's stop is a no-op because nothing was
+        # running yet. That is the "safe to call when not running" contract.
+        self.assertEqual(sum(f.stop_calls for f in created), 1)
+        self.assertTrue(watcher.running)
+
+    def test_it_logs_what_the_scan_saw_each_cycle(self):
+        """The instrument that was missing on 2026-09-27.
+
+        The scan produced no match for five minutes and *neither log could say
+        whether it had seen a single advertisement*. The two candidate causes
+        are different bugs, and this line tells them apart:
+
+            advertisements flat                  -> the scan is dead
+            advertisements growing, matches flat -> the filter/name is wrong
+            matches growing, notifications flat  -> the edge trigger is stuck
+
+        Drives a wake that mutates the counters mid-wait, so the logged delta is
+        a real number rather than a hard-coded zero.
+        """
+        import io
+
+        stream = io.StringIO()
+        logger = logging.getLogger("test.advertisement_watcher.counters")
+        logger.handlers = [logging.StreamHandler(stream)]
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+
+        class _CountingWake:
+            """Stands in for the WinRT callback thread: the counters move while
+            the loop is waiting, which is the only way the delta is non-zero."""
+
+            def __init__(self, target):
+                self._target = target
+
+            async def sleep(self, delay):
+                self._target.advertisements_seen += 4
+                self._target.matches_seen += 1
+                await asyncio.sleep(0)
+
+        async def scenario():
+            watcher, _created, _ = _make_watcher()
+            scanning = ScanningWake(watcher, _CountingWake(watcher), logger=logger)
+            await scanning.sleep(0.01)
+            return watcher
+
+        watcher = _run(scenario())
+        text = stream.getvalue()
+        self.assertIn("advertisement scan this wait:", text)
+        self.assertIn("advertisements=+4", text)
+        self.assertIn("matches=+1", text)
+        self.assertIn("notifications=+0", text)
+        self.assertEqual(watcher.advertisements_seen, 4)
 
     def test_it_degrades_to_a_plain_sleep_when_the_watcher_cannot_start(self):
         class _RefusingWatcher:
