@@ -28,6 +28,7 @@ without one.
 """
 
 import asyncio
+import threading
 import time
 import unittest
 import uuid
@@ -1263,6 +1264,271 @@ class TerminalOsErrorClassificationTests(unittest.TestCase):
         from ovb_rc003.connection_supervisor import TerminalConnectionError
 
         self.assertFalse(_is_terminal_os_error(TerminalConnectionError("already terminal")))
+
+
+class BlockedConsumerDoesNotStallTheDecoderTests(unittest.TestCase):
+    """A consumer callback that blocks must not stop the decoder draining.
+
+    ``_process_control`` -> ``_on_control_event`` -> ``app.py``'s handler is
+    consumer code, and on the ``ipc`` transport it ends at a bare blocking
+    ``WriteFile`` with no timeout (``voice_trigger.py``'s ``_PipeClient.send``,
+    measured at 1478.6 ms against a peer that stops reading). While the worker
+    ran that inline, it stopped draining ``_event_queue`` for the whole stall -
+    and that queue has 64 slots at ~67 notifications/s, i.e. 0.96 s of headroom.
+    The overflow policy then drops the *oldest* item.
+
+    These tests assert the property the split exists to create: the decoder
+    keeps consuming while a consumer call is wedged. They are written to fail
+    against the pre-fix code (where ``_worker_dispatch`` runs inline on the
+    decode thread), which is the only thing that makes them worth having.
+    """
+
+    def _connected(self, env, **kwargs):
+        """Connect a session on a loop this test owns and can close.
+
+        Two deliberate differences from the older helper in ``ConnectTests``,
+        both of which are traps rather than style:
+
+        - a loop is *installed* for this thread first. The rest of this file
+          passes ``asyncio.get_event_loop()`` and only works because an earlier
+          test left one installed; under ``unittest discover`` that is not
+          guaranteed and it raises "There is no current event loop".
+        - that same loop is what runs ``connect()``. ``_run`` creates and then
+          *closes* its own loop, so a session holding it would have a dead loop
+          for ``call_soon_threadsafe`` - the very condition B2's test is about.
+          Here the session's loop outlives the connect, as it does in the
+          bridge, and the caller closes it via ``_close_session``.
+        """
+
+        # Create and install a loop unconditionally rather than probing for
+        # one: every probing form (get_event_loop, the policy's version) emits
+        # a DeprecationWarning when no loop is set, which is exactly the state
+        # this class must tolerate. A fresh loop per test is also what the
+        # session's call_soon_threadsafe path needs - a stale, closed loop is
+        # the B2 failure mode itself.
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        winrt = env.build_winrt_modules()
+        session = RC003BleSession(winrt=winrt, loop=loop, **kwargs)
+        candidate = identity.RC003Candidate(
+            name=env.name, hardware_match=False, handle=env.discovered_info
+        )
+        loop.run_until_complete(session.connect(candidate))
+        return session
+
+    @staticmethod
+    def _close_session(session):
+        """Close a session and its loop, without assuming either is alive."""
+
+        loop = session._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.run_until_complete(session.close())
+            except Exception:
+                pass
+            finally:
+                loop.close()
+                asyncio.set_event_loop(None)
+
+    def test_the_decoder_keeps_running_while_a_consumer_callback_blocks(self):
+        """The load-bearing assertion for B1/P3.
+
+        A consumer that blocks on a real ``threading.Event`` (standing in for
+        the un-timed pipe write) must not stop the *decode* thread from picking
+        the queue empty. Pre-fix the two are the same thread, so the queue can
+        never drain while the callback is inside its wait, and the wait below
+        times out.
+        """
+
+        env = FakeWinRTEnvironment()
+        entered = threading.Event()
+        release = threading.Event()
+        audio_seen = []
+
+        def blocking_consumer(_event):
+            entered.set()
+            # Bounded so a failure is a test failure, not a hung suite. Long
+            # enough that a decode thread sharing this frame is still inside
+            # it when the assertions below run.
+            release.wait(timeout=5.0)
+
+        session = self._connected(
+            env,
+            # frame_size=2 and 2-byte payloads so each fired notification
+            # produces a decoded batch: the point is to observe delivery
+            # *after* the block, so the frames must actually yield samples.
+            on_pcm_frame=audio_seen.append,
+            on_control_event=blocking_consumer,
+        )
+        try:
+            env.control_characteristic.fire(_caps_payload(frame_size=2))
+            self.assertTrue(entered.wait(timeout=2.0), "consumer never ran")
+
+            # The consumer is wedged right now. Feed audio frames behind it and
+            # require the *decode* thread to have drained them into the dispatch
+            # queue - that is the whole fix, observed directly.
+            for _ in range(8):
+                env.audio_characteristic.fire(bytes((0x00, 0x00)))
+
+            self.assertTrue(
+                _wait_until(lambda: session._event_queue.qsize() == 0),
+                "the decode queue never drained while a consumer callback blocked",
+            )
+            # ... and nothing was reported dropped on the decode side ...
+            self.assertEqual(session.dropped_event_count, 0)
+            # ... and the decoder itself is healthy ...
+            self.assertTrue(session._worker_thread.is_alive())
+
+            release.set()
+
+            # Once the consumer returns, the backlog is delivered in order.
+            self.assertTrue(
+                _wait_until(lambda: len(audio_seen) >= 8),
+                f"only {len(audio_seen)} of 8 queued audio batches arrived after release",
+            )
+        finally:
+            release.set()
+            self._close_session(session)
+
+    def test_close_drains_the_dispatch_queue_and_stops_the_dispatch_thread(self):
+        """close() must own the dispatch thread, not merely the decoder.
+
+        This is the discriminator for the split, and it is stated as structure
+        rather than timing so it cannot pass by accident: after ``close()`` a
+        restart must find no dispatch thread and no queued events. Pre-fix there
+        is no dispatch thread at all, so ``_dispatch_thread`` does not exist and
+        the queue is never drained from this side - the test cannot pass on the
+        old code.
+        """
+
+        env = FakeWinRTEnvironment()
+        session = self._connected(
+            env,
+            on_pcm_frame=lambda samples: None,
+            on_control_event=lambda _event: None,
+        )
+        try:
+            env.control_characteristic.fire(_caps_payload(frame_size=2))
+            self.assertTrue(_wait_until(lambda: session._worker_thread.is_alive()))
+            self.assertTrue(session._dispatch_thread.is_alive())
+
+            # Queue something the dispatcher will never get to, so close() has
+            # a non-empty queue to drain rather than an incidentally-empty one.
+            session._dispatch_stop.set()
+            session._dispatch_queue.put(
+                (session._generation, "audio", bytes((0x00, 0x00)))
+            )
+        finally:
+            self._close_session(session)
+
+        self.assertIsNone(session._dispatch_thread)
+        self.assertEqual(session._dispatch_queue.qsize(), 0)
+        self.assertIsNone(session._worker_thread)
+
+    def test_close_reports_failure_when_the_dispatch_thread_will_not_stop(self):
+        """A wedged dispatcher must not be reported as a clean teardown.
+
+        The hazard the split introduces: a consumer call that blocks past the
+        join budget outlives ``close()``. This asserts the failure is loud -
+        the same discipline the worker join already had, which is the whole
+        reason this class has a ``worker_join_failed`` path to reuse.
+        """
+
+        env = FakeWinRTEnvironment()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def wedged_consumer(_event):
+            entered.set()
+            release.wait(timeout=10.0)
+
+        session = self._connected(
+            env,
+            on_pcm_frame=lambda samples: None,
+            on_control_event=wedged_consumer,
+        )
+        try:
+            env.control_characteristic.fire(_caps_payload(frame_size=2))
+            self.assertTrue(entered.wait(timeout=2.0), "consumer never ran")
+
+            # Shrink this instance's join budget so the test is fast and
+            # deterministic: the wedged consumer is released only after close()
+            # has already given up on it.
+            original_join = threading.Thread.join
+
+            def short_join(self, timeout=None):
+                return original_join(self, 0.2)
+
+            threading.Thread.join = short_join
+            try:
+                with self.assertRaises(RuntimeError) as caught:
+                    # Run close() on the session's own loop, so any
+                    # call_soon_threadsafe from teardown lands somewhere real -
+                    # and let the RuntimeError propagate, which is the point.
+                    session._loop.run_until_complete(session.close())
+            finally:
+                threading.Thread.join = original_join
+
+            self.assertIn("did not stop", str(caught.exception))
+        finally:
+            release.set()
+            if session._dispatch_thread is not None:
+                session._dispatch_thread.join(timeout=5.0)
+            if session._worker_thread is not None:
+                session._worker_thread.join(timeout=5.0)
+            self._close_session(session)
+
+    def test_a_full_dispatch_queue_drops_rather_than_blocking_the_decoder(self):
+        """Never block the decode thread, even with the dispatch queue full.
+
+        A blocking ``put`` would reintroduce B1 by another route: the stall
+        would move from the consumer's frame onto the decoder's. Proving this by
+        racing notification fires against the dispatch thread is
+        timing-dependent - whether the queue fills first is not something this
+        test should encode - so the queue is filled deterministically by calling
+        the hand-off directly while the consumer is wedged, and the *invariant*
+        is asserted: the call returns, drops are counted, nothing raises, and
+        the decode side stays live.
+        """
+
+        from ovb_rc003.ble_transport_winrt import _DISPATCH_QUEUE_MAXSIZE
+
+        env = FakeWinRTEnvironment()
+        entered = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        def blocking_consumer(_event):
+            entered.set()
+            release.wait(timeout=5.0)
+
+        session = self._connected(
+            env,
+            on_pcm_frame=lambda samples: None,
+            on_control_event=blocking_consumer,
+            on_error=errors.append,
+        )
+        try:
+            env.control_characteristic.fire(_caps_payload(frame_size=4))
+            self.assertTrue(entered.wait(timeout=2.0), "consumer never ran")
+
+            # The consumer holds the only dispatch thread, so everything below
+            # stays queued. Overflow the bound deliberately; a blocking put
+            # would wedge this test the way it would wedge the decoder.
+            for i in range(_DISPATCH_QUEUE_MAXSIZE + 32):
+                session._enqueue_dispatch(session._generation, "audio", bytes((0x00, 0x00)))
+
+            # The hand-off never raised and accounted for the excess itself.
+            self.assertGreater(session.dropped_dispatch_count, 0)
+            self.assertLessEqual(session._dispatch_queue.qsize(), _DISPATCH_QUEUE_MAXSIZE)
+            # ... and the decode side is untouched by it.
+            self.assertTrue(session._worker_thread.is_alive())
+            self.assertEqual(session.dropped_event_count, 0)
+            # The decoder never saw a queue.Full escape its own frame.
+            self.assertEqual([e for e in errors if isinstance(e, Exception)], [])
+        finally:
+            release.set()
+            self._close_session(session)
 
 
 if __name__ == "__main__":

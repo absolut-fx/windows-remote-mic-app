@@ -107,6 +107,17 @@ DisconnectedCallback = Callable[[], None]
 
 _QUEUE_MAXSIZE = 64
 _WORKER_POLL_SECONDS = 0.2
+# The decode queue above is sized against the *notification* rate (~67/s ->
+# 0.96 s of headroom), so the worker must stay cheap. It used to run the
+# consumer callbacks inline, and one of those is a bare blocking ``WriteFile``
+# on the named pipe with no timeout - measured at 1478.6 ms, which overflows
+# the decode queue and drops the oldest item (see _enqueue). The dispatch queue
+# therefore has to be large enough that a stalled consumer cannot make the
+# *decoder* drop frames: it accumulates decoded events for as long as one
+# consumer call is wedged, and 256 covers ~3.8 s of the same notification rate.
+# Depth is deliberately different from the decode queue on purpose - this
+# queue protects the link, that one bounds latency.
+_DISPATCH_QUEUE_MAXSIZE = 256
 
 
 class WinRTUnavailableError(Exception):
@@ -351,7 +362,17 @@ class RC003BleSession:
         self._event_queue: "queue.Queue[tuple]" = queue.Queue(maxsize=_QUEUE_MAXSIZE)
         self._worker_thread: Optional[threading.Thread] = None
         self._worker_stop = threading.Event()
+        #: Decoded events waiting for the dispatch thread. Separate from the
+        #: decode queue so a consumer callback that blocks (the ipc transport's
+        #: un-timed pipe write, measured at 1478.6 ms) stalls *this* queue
+        #: rather than the decoder - see _DISPATCH_QUEUE_MAXSIZE.
+        self._dispatch_queue: "queue.Queue[tuple]" = queue.Queue(
+            maxsize=_DISPATCH_QUEUE_MAXSIZE
+        )
+        self._dispatch_thread: Optional[threading.Thread] = None
+        self._dispatch_stop = threading.Event()
         self.dropped_event_count = 0
+        self.dropped_dispatch_count = 0
         # Gates send_mic_open_threadsafe()'s scheduled write - see that
         # method's docstring.
         self._closing = False
@@ -702,11 +723,56 @@ class RC003BleSession:
             target=self._worker_loop, args=(generation,), daemon=True
         )
         self._worker_thread.start()
+        self._dispatch_stop.clear()
+        self._dispatch_thread = threading.Thread(
+            target=self._dispatch_loop, args=(generation,), daemon=True
+        )
+        self._dispatch_thread.start()
 
     def _worker_loop(self, generation: int) -> None:
         while not self._worker_stop.is_set():
             try:
                 item_generation, kind, payload = self._event_queue.get(
+                    timeout=_WORKER_POLL_SECONDS
+                )
+            except queue.Empty:
+                continue
+            if item_generation != generation:
+                continue  # stale event from a previous/torn-down session
+            self._enqueue_dispatch(item_generation, kind, payload)
+
+    def _enqueue_dispatch(self, generation: int, kind: str, payload: bytes) -> None:
+        """Hand one decoded event to the dispatch thread.
+
+        The decode worker must never run a consumer callback, because one of
+        them blocks on an un-timed pipe write: a 1478.6 ms stall on this thread
+        overflows the 64-slot decode queue (0.96 s of headroom at ~67
+        notifications/s) and the drop-oldest policy discards a frame the link
+        actually needed. Handing off keeps this thread at decode cost only.
+
+        This queue is sized generously (see _DISPATCH_QUEUE_MAXSIZE) because its
+        overflow is a *drop*, and a dropped MIC_BUTTON is a press that silently
+        never opens the mic. It should not fill in practice: it only grows while
+        one consumer call is wedged, and it drains as soon as that returns.
+        """
+
+        item = (generation, kind, payload)
+        try:
+            self._dispatch_queue.put_nowait(item)
+        except queue.Full:
+            # Deliberately drop the *newest* rather than the oldest. On the
+            # decode queue drop-oldest is right (the newest frame is the stale
+            # one relative to a fresh connect); here the queue is only full
+            # because the consumer is wedged, and the item most likely to be
+            # redundant is the one arriving on top of an already-backlogged
+            # stream. Never blocking is the invariant that matters - a blocking
+            # put would put the stall right back on the decode thread.
+            self.dropped_dispatch_count += 1
+
+    def _dispatch_loop(self, generation: int) -> None:
+        while not self._dispatch_stop.is_set():
+            try:
+                item_generation, kind, payload = self._dispatch_queue.get(
                     timeout=_WORKER_POLL_SECONDS
                 )
             except queue.Empty:
@@ -798,6 +864,16 @@ class RC003BleSession:
         await self._cancel_pending_mic_open_writes()
 
         worker_join_failed = False
+        # Stop the decoder first, then the dispatcher. Once _worker_stop is set
+        # the decoder can add at most one more item (it may already be past its
+        # loop guard with an item in hand), so the dispatch queue stops growing
+        # and can be drained by the join below. Joining in this order means a
+        # consumer call still running at close time is waited on *here* rather
+        # than outliving this method - otherwise close() would report a clean
+        # teardown while a wedged pipe write (up to 1478.6 ms measured) was
+        # still in flight on the dispatch thread, which is exactly the "reports
+        # success over a live worker" failure this class was already bitten by
+        # (see _worker_dispatch).
         self._worker_stop.set()
         if self._worker_thread is not None:
             self._worker_thread.join(timeout=2.0)
@@ -808,6 +884,23 @@ class RC003BleSession:
         while True:  # drain so a future restart never replays stale events
             try:
                 self._event_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        # Give an in-flight consumer call the join budget again here rather
+        # than sharing one deadline with the decoder join above: the two
+        # threads stall for unrelated reasons, and a single budget would let
+        # a slow decoder eat the dispatcher's time and report a false failure.
+        self._dispatch_stop.set()
+        if self._dispatch_thread is not None:
+            self._dispatch_thread.join(timeout=2.0)
+            if self._dispatch_thread.is_alive():
+                worker_join_failed = True
+            else:
+                self._dispatch_thread = None
+        while True:
+            try:
+                self._dispatch_queue.get_nowait()
             except queue.Empty:
                 break
 
@@ -880,9 +973,12 @@ class RC003BleSession:
         if worker_join_failed:
             # Raised only now, after every independent GATT cleanup step
             # above has already been attempted - see the method docstring.
+            # Named for both threads because either one still running means
+            # the same thing to the caller: this session owner must be
+            # retained, not replaced.
             raise RuntimeError(
-                "ATVV worker thread did not stop within close()'s join "
-                "timeout; the BLE session owner must be retained, not "
+                "ATVV worker/dispatch thread did not stop within close()'s "
+                "join timeout; the BLE session owner must be retained, not "
                 "dropped, and no reconnect may start a replacement "
                 "generation over it"
             )
