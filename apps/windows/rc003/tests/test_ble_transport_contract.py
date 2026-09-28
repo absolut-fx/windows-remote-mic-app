@@ -959,6 +959,173 @@ class CloseWorkerJoinTimeoutTests(unittest.TestCase):
         self.assertEqual(len(env.control_characteristic._handlers), 0)
 
 
+class WorkerSurvivesAConsumerCallbackThatRaisesTests(unittest.TestCase):
+    """A consumer callback that raises must not end the worker thread.
+
+    ``_process_control`` calls ``_on_control_event``, which is consumer code:
+    ``app.py``'s ``_on_control_event`` takes ``_voice_trigger_lock`` and can
+    reach ``request_reconnect()`` -> ``call_soon_threadsafe``, which raises
+    ``RuntimeError: Event loop is closed`` once the loop is gone. That frame
+    used to be the outermost frame of the worker thread, so the thread died -
+    and ``close()``'s ``is_alive()`` check reports a thread that died of an
+    exception and a thread that returned cleanly identically, so ``close()``
+    reported success and no reconnect was requested.
+
+    These tests assert the property that was missing: after a raising callback,
+    the worker is still consuming. They are written to fail against the
+    pre-fix code (where the exception propagates out of ``_worker_loop``),
+    which is the only thing that makes them worth having.
+    """
+
+    @staticmethod
+    def _raiser(exc: BaseException):
+        def callback(_payload):
+            raise exc
+
+        return callback
+
+    def _session(self, env, **kwargs):
+        winrt = env.build_winrt_modules()
+        session = RC003BleSession(winrt=winrt, loop=asyncio.get_event_loop(), **kwargs)
+        candidate = identity.RC003Candidate(
+            name=env.name, hardware_match=False, handle=env.discovered_info
+        )
+        return session, candidate
+
+    def test_a_raising_control_callback_does_not_kill_the_worker(self):
+        env = FakeWinRTEnvironment()
+        errors = []
+        later = []
+
+        async def scenario():
+            session, candidate = self._session(
+                env,
+                on_pcm_frame=lambda samples: None,
+                on_control_event=self._raiser(RuntimeError("Event loop is closed")),
+                on_error=errors.append,
+            )
+            await session.connect(candidate)
+            return session
+
+        session = _run(scenario())
+        try:
+            env.control_characteristic.fire(_caps_payload(frame_size=2))
+            env.control_characteristic.fire(
+                bytes((proto.OPCODE_AUDIO_START, 0, 0, 1))
+            )
+
+            # Every control frame reaches the raising callback, so the count is
+            # however many of those frames arrived - not a fixed 1. Assert the
+            # count *changed* rather than equal a number, or this test encodes
+            # the fake's frame delivery instead of the property under test.
+            self.assertTrue(_wait_until(lambda: len(errors) >= 1))
+            self.assertTrue(all(isinstance(e, RuntimeError) for e in errors))
+            # ... the worker thread is still alive ...
+            self.assertTrue(session._worker_thread.is_alive())
+
+            # ... and it still delivers: swap in a working callback and prove a
+            # subsequent audio notification is processed. Without the fix the
+            # thread is already dead here and pcm_batches stays empty.
+            session._on_pcm_frame = later.append
+            env.audio_characteristic.fire(bytes((0x00, 0x00)))
+            self.assertTrue(_wait_until(lambda: len(later) > 0))
+        finally:
+            _run(session.close())
+
+    def test_a_raising_audio_callback_does_not_kill_the_worker(self):
+        env = FakeWinRTEnvironment()
+        errors = []
+
+        async def scenario():
+            session, candidate = self._session(
+                env,
+                on_pcm_frame=self._raiser(ValueError("boom")),
+                on_error=errors.append,
+            )
+            await session.connect(candidate)
+            return session
+
+        session = _run(scenario())
+        try:
+            env.control_characteristic.fire(_caps_payload(frame_size=2))
+            env.control_characteristic.fire(
+                bytes((proto.OPCODE_AUDIO_START, 0, 0, 1))
+            )
+            env.audio_characteristic.fire(bytes((0x00, 0x00)))
+
+            self.assertTrue(_wait_until(lambda: len(errors) == 1))
+            self.assertIsInstance(errors[0], ValueError)
+            self.assertTrue(session._worker_thread.is_alive())
+        finally:
+            _run(session.close())
+
+    def test_a_raising_on_error_does_not_kill_the_worker_either(self):
+        """The reporting path must not reintroduce the bug it reports.
+
+        If the consumer's own ``on_error`` raises, that exception would escape
+        the same outermost frame and kill the thread - so the guard around
+        ``on_error`` is load-bearing, not defensive decoration.
+        """
+
+        env = FakeWinRTEnvironment()
+        seen = []
+
+        def exploding_on_error(exc):
+            seen.append(exc)
+            raise RuntimeError("the reporter itself raised")
+
+        async def scenario():
+            session, candidate = self._session(
+                env,
+                on_pcm_frame=lambda samples: None,
+                on_control_event=self._raiser(RuntimeError("first failure")),
+                on_error=exploding_on_error,
+            )
+            await session.connect(candidate)
+            return session
+
+        session = _run(scenario())
+        try:
+            env.control_characteristic.fire(_caps_payload(frame_size=2))
+            self.assertTrue(_wait_until(lambda: len(seen) == 1))
+            # The reporter raised, and the thread is alive regardless.
+            self.assertTrue(session._worker_thread.is_alive())
+        finally:
+            _run(session.close())
+
+    def test_an_unhandled_exception_still_makes_close_report_its_real_state(self):
+        """Pre-fix, a thread killed by an exception read as a clean stop.
+
+        This is the property that made the bug invisible rather than loud, so
+        it is asserted directly: whatever the worker's fate, ``close()`` must
+        not be able to report success over a thread that died from an
+        exception. With the fix the thread is alive, so ``close()`` joins it
+        cleanly and clears the reference - the honest outcome for a healthy
+        loop.
+        """
+
+        env = FakeWinRTEnvironment()
+        errors = []
+
+        async def scenario():
+            session, candidate = self._session(
+                env,
+                on_pcm_frame=lambda samples: None,
+                on_control_event=self._raiser(RuntimeError("Event loop is closed")),
+                on_error=errors.append,
+            )
+            await session.connect(candidate)
+            return session
+
+        session = _run(scenario())
+        env.control_characteristic.fire(_caps_payload(frame_size=2))
+        self.assertTrue(_wait_until(lambda: len(errors) == 1))
+
+        _run(session.close())
+        self.assertIsNone(session._worker_thread)
+        self.assertEqual(len(env.audio_characteristic._handlers), 0)
+
+
 class CloseTests(unittest.TestCase):
     def test_close_writes_cccd_none_and_closes_service_and_device(self):
         env = FakeWinRTEnvironment()

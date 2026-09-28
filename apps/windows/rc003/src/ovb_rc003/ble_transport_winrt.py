@@ -713,10 +713,45 @@ class RC003BleSession:
                 continue
             if item_generation != generation:
                 continue  # stale event from a previous/torn-down session
+            self._worker_dispatch(kind, payload)
+
+    def _worker_dispatch(self, kind: str, payload: bytes) -> None:
+        """Run one handler on the worker thread, surviving any exception it raises.
+
+        This is the outermost frame of the worker thread, so an exception that
+        escapes it ends the thread - permanently, and silently. Both arms call
+        consumer callbacks that are not ours: ``_on_control_event`` reaches
+        ``app.py``'s ``_on_control_event``, which takes ``_voice_trigger_lock``
+        and can call ``request_reconnect()`` -> ``call_soon_threadsafe``, which
+        raises ``RuntimeError: Event loop is closed`` if the loop has already
+        gone away. The frame then dies with the thread.
+
+        What made that failure invisible, rather than loud, is the pair with
+        ``close()``: its ``self._worker_thread.is_alive()`` check reads ``False``
+        for a thread that died from an exception exactly as it does for one that
+        returned cleanly, so ``close()`` reported success and no reconnect was
+        ever requested. Audio and control then stop for the rest of the session
+        while every layer reports health.
+
+        The exception is routed to ``on_error`` for the same reason every other
+        failure here is: one channel, so a consumer cannot receive a reconnect
+        request from one path and silence from another. ``_on_error`` is called
+        defensively because a consumer-supplied callback that raises must not be
+        able to end the loop either - that would reintroduce this bug through the
+        reporting path.
+        """
+
+        try:
             if kind == "control":
                 self._process_control(payload)
-            elif kind == "audio":
+            else:
                 self._process_audio(payload)
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            if self._on_error is not None:
+                try:
+                    self._on_error(exc)
+                except Exception:  # noqa: BLE001 - the reporter must not kill the loop
+                    pass
 
     def _process_control(self, payload: bytes) -> None:
         try:
