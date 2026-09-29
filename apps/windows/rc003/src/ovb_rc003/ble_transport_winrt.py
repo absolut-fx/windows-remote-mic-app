@@ -454,6 +454,7 @@ class RC003BleSession:
             # something else. Look for the
             # 'ble_transport_winrt: populate step status=' lines.
             _log = logging.getLogger(__name__)
+            _attempt_started = time.perf_counter()
             _started = time.perf_counter()
             populate_result = await self._device.get_gatt_services_async()
             _populate_status = populate_result.status
@@ -505,6 +506,8 @@ class RC003BleSession:
                     f"{len(_service_candidates)} services)"
                 )
 
+            self._check_attempt_budget(_attempt_started, "before-characteristics")
+
             self._tx_characteristic = await self._require_characteristic(
                 self._service, proto.VOICE_TX_UUID, winrt
             )
@@ -514,6 +517,10 @@ class RC003BleSession:
             self._control_characteristic = await self._require_characteristic(
                 self._service, proto.VOICE_CONTROL_UUID, winrt
             )
+            # Three characteristics at ~7.7 s each is 23 s on a silent device -
+            # more than the whole budget. Checked after each one so the attempt
+            # stops at the budget rather than three calls past it.
+            self._check_attempt_budget(_attempt_started, "characteristics")
 
             self._audio_token = self._audio_characteristic.add_value_changed(
                 self._handle_audio_notification
@@ -522,8 +529,14 @@ class RC003BleSession:
                 self._handle_control_notification
             )
 
+            self._check_attempt_budget(_attempt_started, "before-cccd")
+
             for characteristic in (self._audio_characteristic, self._control_characteristic):
                 await self._subscribe_notifications(characteristic, winrt)
+                # Checked per write: the CCCD retry can spend ~24 s on its own
+                # (3 x ~7.7 s) and must not push a doomed attempt past the
+                # budget by a whole multiple.
+                self._check_attempt_budget(_attempt_started, "cccd")
 
             self._start_worker(my_generation)
             await self._write_tx(proto.GET_CAPABILITIES_V10)
@@ -538,6 +551,40 @@ class RC003BleSession:
     #: how long to wait between them. See _subscribe_notifications.
     _SUBSCRIBE_ATTEMPTS = 3
     _SUBSCRIBE_RETRY_DELAY = 0.4
+
+    #: Wall-clock ceiling for ONE connect attempt.
+    #:
+    #: MEASURED 2026-09-29. Every UNCACHED GATT call against a device that is
+    #: not answering costs ~7.7 s before reporting UNREACHABLE, and one attempt
+    #: makes seven of them (service, three characteristics, three CCCD writes).
+    #: The fallbacks added in 5ec443c and e6ef4ba make each of those calls
+    #: survivable, which has the perverse effect of making a doomed attempt
+    #: survive all seven: measured at ~55 s per attempt, and ten consecutive
+    #: attempts spanning 17 minutes on a device that was not advertising at
+    #: all (`matches=+0` ten times, `matches=+1` zero times).
+    #:
+    #: A healthy connect is ~4-5 s end to end (08:08:14.417 -> 08:08:18.566),
+    #: so a 20 s ceiling is ~4x headroom on a working device while capping a
+    #: doomed one at roughly a third of what it was. When the budget trips the
+    #: supervisor backs off and retries, which is the useful behaviour when the
+    #: device is not there; grinding out the remaining calls is not.
+    _CONNECT_ATTEMPT_BUDGET = 20.0
+
+    def _check_attempt_budget(self, started: float, stage: str) -> float:
+        """Abort a connect attempt that has run past the wall-clock budget."""
+        elapsed = time.perf_counter() - started
+        if elapsed > self._CONNECT_ATTEMPT_BUDGET:
+            logging.getLogger(__name__).info(
+                "connect attempt budget exhausted after %.1fs at stage=%s "
+                "(budget=%.1fs) - abandoning rather than making the remaining "
+                "UNCACHED calls against a device that is not answering",
+                elapsed, stage, self._CONNECT_ATTEMPT_BUDGET,
+            )
+            raise ConnectionError(
+                f"connect attempt exceeded its {self._CONNECT_ATTEMPT_BUDGET:.0f}s "
+                f"budget at stage={stage} (elapsed {elapsed:.1f}s)"
+            )
+        return elapsed
 
     async def _subscribe_notifications(self, characteristic, winrt: WinRTModules) -> None:
         """Write the CCCD, retrying a cold-transport failure in place.

@@ -226,5 +226,59 @@ class SubscribeRetryTests(_LoopOwningTestCase):
         )
 
 
+class AttemptBudgetTests(_LoopOwningTestCase):
+    """A connect attempt must not grind out every call against a silent device.
+
+    MEASURED 2026-09-29: every UNCACHED GATT call against an absent device
+    costs ~7.7 s and one attempt makes seven, so the fallbacks in 5ec443c and
+    e6ef4ba - which rescue each call individually - let a doomed attempt run
+    all seven for ~55 s. Ten of those spanned 17 minutes on a device that was
+    not advertising at all.
+    """
+
+    def _session(self, env):
+        return ble_transport_winrt.RC003BleSession(
+            winrt=env.build_winrt_modules(),
+            loop=self._loop,
+            on_pcm_frame=lambda samples: None,
+        )
+
+    def test_the_budget_leaves_headroom_over_a_measured_healthy_connect(self):
+        env = fake_winrt.FakeWinRTEnvironment()
+        session = self._session(env)
+
+        # 08:08:14.417 -> 08:08:18.566 is 4.1 s for a full healthy connect on
+        # this machine. The ceiling must stay a multiple of that, not a guess.
+        self.assertGreaterEqual(
+            session._CONNECT_ATTEMPT_BUDGET,
+            4.0 * 4.1,
+            "the budget must keep >=4x headroom over a measured healthy connect",
+        )
+
+    def test_an_exhausted_budget_raises_before_the_next_call(self):
+        import time
+
+        env = fake_winrt.FakeWinRTEnvironment()
+        session = self._session(env)
+        started = time.perf_counter() - (session._CONNECT_ATTEMPT_BUDGET + 1.0)
+
+        with self.assertRaises(ConnectionError) as ctx:
+            session._check_attempt_budget(started, "characteristics")
+
+        self.assertIn("budget", str(ctx.exception))
+        self.assertIn("characteristics", str(ctx.exception))
+
+    def test_a_healthy_attempt_is_not_aborted(self):
+        import time
+
+        env = fake_winrt.FakeWinRTEnvironment()
+        session = self._session(env)
+        started = time.perf_counter()  # just began
+
+        elapsed = session._check_attempt_budget(started, "characteristics")
+
+        self.assertLess(elapsed, session._CONNECT_ATTEMPT_BUDGET)
+
+
 if __name__ == "__main__":
     unittest.main()
