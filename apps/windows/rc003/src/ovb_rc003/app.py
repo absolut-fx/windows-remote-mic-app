@@ -518,7 +518,7 @@ class RC003App:
             # it - as the bug report suggested - would have been wrong: a
             # blocking write under a lock that a control event needs is the
             # same stall, newly deadlock-shaped.)
-            self._voice_trigger.close()
+            await asyncio.to_thread(self._voice_trigger.close)
         except Exception:
             self._logger.exception("cleanup: closing the voice trigger failed")
 
