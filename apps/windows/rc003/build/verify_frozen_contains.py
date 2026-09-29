@@ -15,7 +15,10 @@ from PyInstaller.archive.readers import ZlibArchiveReader
 
 target = sys.argv[1]
 MARKERS = [
-    # 5ec443c — characteristic cache fallback (the cold-start fix)
+    # e6ef4ba — CCCD notification-subscribe retry (last cold-start step)
+    "subscribe retry: CCCD write failed",
+    "CCCD write succeeded on attempt",
+    # 5ec443c — characteristic cache fallback
     "characteristic step fallback: recovered",
     "from the cached GATT table",
     # f0c1e44 — HID enumeration retry
