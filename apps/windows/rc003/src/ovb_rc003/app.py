@@ -500,6 +500,24 @@ class RC003App:
             # process, so say BYE before it goes: the host then logs a clean
             # departure and ends the session at once, instead of having to
             # infer it from a broken pipe. A no-op for the keyboard transport.
+            #
+            # B3: run it off the event loop. ``send()`` is a bare ``WriteFile``
+            # with no timeout (``voice_trigger.py:411``), measured at **1478 ms**
+            # against a peer that stops reading - and this coroutine runs on
+            # ``T_loop``, which the supervisor, the BLE connect/close and every
+            # GATT write also share. A disconnect during an active HOLD or
+            # TOGGLE session stalled the whole loop for the length of that
+            # write. ``to_thread`` keeps the await so teardown still does not
+            # proceed until the BYE is on the wire, ordering preserved.
+            #
+            # Deliberately NOT under ``_voice_trigger_lock``: ``close()``
+            # touches only its own ``_client``/``_pressed`` and none of the
+            # voice state machine the lock serializes between the Raw Input and
+            # ATVV control threads, so taking it would add contention without
+            # protecting anything. (The lock is also why moving this *inside*
+            # it - as the bug report suggested - would have been wrong: a
+            # blocking write under a lock that a control event needs is the
+            # same stall, newly deadlock-shaped.)
             self._voice_trigger.close()
         except Exception:
             self._logger.exception("cleanup: closing the voice trigger failed")

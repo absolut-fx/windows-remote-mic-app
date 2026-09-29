@@ -793,6 +793,93 @@ class CrossThreadReconnectTests(_AppWiringTestCase):
         self.assertNotEqual(reconnect_calls[0], threading.main_thread())
 
 
+class VoiceTriggerCloseOffTheLoopTests(_AppWiringTestCase):
+    """B3: the voice trigger's ``close()`` must not run on the event loop
+    thread, and must not run while ``_voice_trigger_lock`` is held.
+
+    ``voice_trigger.ipc``'s ``send()`` is a bare ``WriteFile`` with no timeout
+    (``voice_trigger.py:411``), measured at **1478 ms** against a peer that
+    stops reading. ``_cleanup_once`` used to call ``close()`` on ``T_loop``,
+    where every other teardown step and the whole connection supervisor share
+    the thread - so a disconnect during an active session froze the loop for
+    the length of the write.
+
+    The two halves are separate assertions on purpose. Off-loop placement is
+    the scheduling fix; not-holding-the-lock is the deadlock fix. A version
+    that moved the call to a thread *while still holding* the lock would pass
+    the first and deadlock the second, which is why neither alone is enough.
+    """
+
+    def test_close_does_not_run_on_the_event_loop_thread(self):
+        trigger = _RecordingVoiceTrigger()
+        self.app._voice_trigger = trigger
+
+        def _record_loop_thread():
+            trigger.loop_thread_ident = threading.get_ident()
+
+        self._loop.call_soon_threadsafe(_record_loop_thread)
+        self._loop.run_until_complete(asyncio.sleep(0))
+
+        _run(self.app._cleanup_once())
+
+        self.assertEqual(trigger.close_calls, 1)
+        self.assertIsNotNone(
+            trigger.recorded_thread_ident, "close() was never called"
+        )
+        self.assertNotEqual(
+            trigger.recorded_thread_ident,
+            trigger.loop_thread_ident,
+            "voice trigger close() ran on the event loop thread; a blocking "
+            "WriteFile there (1478 ms measured against a peer that stops "
+            "reading) stalls the supervisor, the BLE connect/close and every "
+            "GATT write with it",
+        )
+
+    def test_close_does_not_run_while_the_voice_trigger_lock_is_held(self):
+        trigger = _RecordingVoiceTrigger()
+        self.app._voice_trigger = trigger
+        lock = self.app._voice_trigger_lock
+        trigger.bind_lock(lock)
+
+        _run(self.app._cleanup_once())
+
+        self.assertEqual(trigger.close_calls, 1)
+        self.assertFalse(
+            trigger.lock_was_held,
+            "voice trigger close() ran while _voice_trigger_lock was held; a "
+            "control event in flight then blocks on the same lock behind a "
+            "1.5 s pipe write",
+        )
+        # And the lock must really be free afterwards, not merely released by
+        # the observer - otherwise the assertion above could pass on a lock
+        # that was still held.
+        self.assertTrue(lock.acquire(timeout=1.0))
+        lock.release()
+
+
+class _RecordingVoiceTrigger:
+    """Records the context ``close()`` ran in. Nothing else is exercised."""
+
+    def __init__(self) -> None:
+        self.close_calls = 0
+        self.recorded_thread_ident = None
+        self.loop_thread_ident = None
+        self.lock_was_held = False
+        self._lock = None
+
+    def bind_lock(self, lock) -> None:
+        self._lock = lock
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self.recorded_thread_ident = threading.get_ident()
+        if self._lock is not None:
+            # ``locked()`` is the only non-consuming way to ask: acquiring here
+            # would block behind the very lock under test and turn a fast
+            # assertion into a hang.
+            self.lock_was_held = self._lock.locked()
+
+
 class CleanupOwnershipTests(_AppWiringTestCase):
     """XRBM-019 P1 #2/#5: _cleanup_once() must attempt every one of the
     four steps (voice, HID, BLE, playback) regardless of any single step's
