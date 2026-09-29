@@ -66,93 +66,35 @@ class _LoopOwningTestCase(unittest.TestCase):
         return captured
 
 
-class CharacteristicCacheFallbackTests(_LoopOwningTestCase):
-    """A failed UNCACHED characteristic query must not throw the attempt away.
+class CharacteristicCacheFallbackRemoved(unittest.TestCase):
+    """Tombstone: the cached-GATT characteristic fallback (5ec443c) is reverted.
 
-    Measured 2026-09-29, one post-reboot connect:
+    Kept in the suite so the decision is visible where a future change would
+    hit it, not only in a commit message. It measured well - 12-14 s failures
+    recovered in 4-48 ms, three for three on hardware - and was removed
+    anyway, because it contradicted the documented reason the characteristic
+    query uses UNCACHED: a stale or incomplete Windows GATT cache can hide the
+    ATVV characteristics, so a cache fallback can hand back an outdated table
+    and mis-subscribe silently.
 
-        13:24:20  characteristic step UNREACHABLE (+14.0s) -> attempt died
-        13:24:49  characteristic step UNREACHABLE (+12.2s) -> attempt died
-        13:25:05  capabilities received      67 s after bridge start
-
-    with the fallback live, the same boot recovered three consecutive
-    characteristic failures in 48 ms, 32 ms and 4 ms.
+    Later evidence made the speed unnecessary anyway: the bridge connects
+    3.6 s after the device announces itself ("RC003 is awake" 13:52:26.408 ->
+    capabilities 13:52:31.288), and the first-press delay is the device's own
+    wake time, not this call.
     """
 
-    def _require(self, env):
-        winrt = env.build_winrt_modules()
-        wanted = str(env.audio_characteristic.uuid)
-        return self._run(
-            ble_transport_winrt.RC003BleSession._require_characteristic(
-                env.service, wanted, winrt
-            )
+    def test_the_cached_gatt_fallback_is_absent_from_the_source(self):
+        import inspect
+
+        source = inspect.getsource(
+            ble_transport_winrt.RC003BleSession._require_characteristic
         )
-
-    def _env_answering(self, by_mode):
-        env = fake_winrt.FakeWinRTEnvironment()
-
-        async def query(cache_mode):
-            return by_mode(cache_mode)
-
-        env.service.get_characteristics_with_cache_mode_async = query
-        return env
-
-    def test_cached_table_recovers_what_the_uncached_query_lost(self):
-        env = fake_winrt.FakeWinRTEnvironment()
-        service = env.service
-
-        def by_mode(cache_mode):
-            if cache_mode == UNCACHED:
-                return fake_winrt.FakeGattCharacteristicsResult(UNREACHABLE, [])
-            return fake_winrt.FakeGattCharacteristicsResult(
-                SUCCESS, list(service._characteristics.values())
-            )
-
-        env = self._env_answering(by_mode)
-        captured = self._capture()
-
-        found = self._require(env)
-
-        self.assertIsNotNone(found, "the cached table should have supplied it")
-        self.assertTrue(
-            [m for m in captured if "characteristic step fallback: recovered" in m],
-            f"the cached table must be consulted and must recover the UUID; "
-            f"captured: {captured!r}",
+        self.assertNotIn(
+            "bluetooth_cache_mode.CACHED",
+            source,
+            "the CACHED GATT fallback is reverted; if this fails the revert was "
+            "undone and the stale-cache mis-subscribe risk is back",
         )
-        self.assertFalse(
-            [m for m in captured if "absent from the cached GATT table" in m],
-            "the fallback reported a miss while another mode had the UUID",
-        )
-
-    def test_a_successful_uncached_query_is_unchanged(self):
-        """No currently-working connect may change behaviour."""
-        env = self._env_answering(
-            lambda _mode: fake_winrt.FakeGattCharacteristicsResult(
-                SUCCESS, list(env.service._characteristics.values())
-            )
-        )
-        captured = self._capture()
-
-        self.assertIsNotNone(self._require(env))
-        self.assertFalse(
-            [m for m in captured if "fallback" in m],
-            f"the fallback must not run when UNCACHED succeeds: {captured!r}",
-        )
-
-    def test_a_miss_in_both_tables_still_raises_the_original_error(self):
-        env = self._env_answering(
-            lambda _mode: fake_winrt.FakeGattCharacteristicsResult(UNREACHABLE, [])
-        )
-        self._capture()
-
-        with self.assertRaises(ConnectionError) as ctx:
-            self._require(env)
-
-        # Not softened or relabelled. Asserted on the integer because this fake
-        # cannot resolve the symbolic enum name - the same limitation the
-        # contract test documents as "UNKNOWN(3)".
-        self.assertIn("ATVV characteristic not found", str(ctx.exception))
-        self.assertIn("(1)", str(ctx.exception))
 
 
 class SubscribeRetryTests(_LoopOwningTestCase):

@@ -674,66 +674,28 @@ class RC003BleSession:
             (time.perf_counter() - _started) * 1000.0,
         )
         if _status != winrt.gatt_communication_status.SUCCESS:
-            # The service step above already survives this exact flake by
-            # searching an enumeration it was handed for free. There is no
-            # equivalent free table here - the UNCACHED call is the one that
-            # failed - but there IS another source the connect() path is
-            # already known to trust: the per-service GATT cache Windows
-            # persists, which the populate step reads 824/824 times in ~0.2 s.
+            # REVERTED 2026-09-29 (was 5ec443c). This branch briefly fell back
+            # to the CACHED GATT table here, which measured well - 12-14 s
+            # failures recovered in 4-48 ms, 3 for 3 on hardware - and is being
+            # removed anyway, because it contradicted the reason this call is
+            # made with UNCACHED in the first place. The comment above records
+            # it: "a stale or incomplete cache can hide the ATVV
+            # characteristics... so the device is re-read on the wire instead
+            # of trusting the local cache." A stale-cache fallback can hand back
+            # an outdated characteristic table and mis-subscribe, silently,
+            # which is a worse failure than the slow one it removes.
             #
-            # MEASURED 2026-09-29, this was the whole cold-start delay. One
-            # post-reboot connect spent 22 s and 24 s on two attempts that both
-            # died here, and only succeeded on the third:
+            # The evidence that made it unnecessary came later: the bridge
+            # connects 3.6 s after the device announces itself
+            # ("RC003 is awake" 13:52:26.408 -> capabilities 13:52:31.288), and
+            # the long first-press delay is the device's own wake time, not
+            # this call. So the speed was not buying the user anything.
             #
-            #   13:24:20 characteristic step UNREACHABLE (+14.0s) -> attempt failed
-            #   13:24:49 characteristic step UNREACHABLE (+12.2s) -> attempt failed
-            #   13:25:05 capabilities received          (67 s after bridge start)
-            #
-            # Both earlier failures had already recovered their *service* via
-            # the service-step fallback 44 ms after it failed; the
-            # characteristic step was the only remaining reason to throw the
-            # attempt away. Worth noting what this does and does not fix: the
-            # press is transmitted over BLE, so every press before the link is
-            # up is still lost with no log line at all - the fix makes the link
-            # come up on the first attempt instead of the third, it does not
-            # make a press survive a link that does not exist yet.
-            #
-            # Strictly a repair of a failed attempt, same property the
-            # service-step fallback documents: this branch is only reachable
-            # where the code would otherwise raise, so no currently successful
-            # connect changes behaviour, and a miss falls through to exactly
-            # the same ConnectionError as before.
-            _fallback_started = time.perf_counter()
-            _cached = None
-            try:
-                _cached = await service.get_characteristics_with_cache_mode_async(
-                    winrt.bluetooth_cache_mode.CACHED
-                )
-            except Exception:  # noqa: BLE001 - a cache miss is not fatal here
-                _cached = None
-            _cached_list = list(
-                getattr(_cached, "characteristics", None) or []
-            ) if _cached is not None else []
-            _cached_uuids = [
-                str(getattr(c, "uuid", "")).casefold() for c in _cached_list
-            ]
-            for _characteristic, _cached_uuid in zip(_cached_list, _cached_uuids):
-                if _cached_uuid == str(parsed_uuid).casefold():
-                    logging.getLogger(__name__).info(
-                        "characteristic step fallback: recovered %s from the "
-                        "cached GATT table count=%d elapsed_ms=%.1f",
-                        str(parsed_uuid).casefold(),
-                        len(_cached_uuids),
-                        (time.perf_counter() - _fallback_started) * 1000.0,
-                    )
-                    return _characteristic
-            logging.getLogger(__name__).info(
-                "characteristic step fallback: %s absent from the cached GATT "
-                "table too count=%d elapsed_ms=%.1f",
-                str(parsed_uuid).casefold(),
-                len(_cached_uuids),
-                (time.perf_counter() - _fallback_started) * 1000.0,
-            )
+            # Cost of reverting, stated rather than assumed: on a cold radio
+            # this step returns UNREACHABLE and the whole attempt is thrown
+            # away after ~8-14 s, as it was before. The connect-attempt budget
+            # (328c5f7) and the CCCD retry (e6ef4ba) remain, so a doomed
+            # attempt still costs at most 20 s.
             raise ConnectionError(
                 f"ATVV characteristic not found: {characteristic_uuid} ("
                 f"{_status_label} ({int(_status)}))"
