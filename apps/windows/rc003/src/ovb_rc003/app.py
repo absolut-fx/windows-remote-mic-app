@@ -57,6 +57,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from typing import List, Optional
 
 from . import (
@@ -171,6 +172,22 @@ class RC003App:
         self._voice_legacy_transform_declined_for = None
         self._ble_session: Optional[ble_transport_winrt.RC003BleSession] = None
         self._hid_listener: Optional[raw_input_windows.RawInputButtonListener] = None
+        # HID enumeration is a one-shot at startup, and the remote's HID
+        # collection is not necessarily enumerated yet in the instant the bridge
+        # starts - which is the common case right after a reboot, where the
+        # receiver is still coming up. Before this, "not found" meant the
+        # buttons were dead for the lifetime of the process, with no retry and
+        # no way to notice the device later (the Raw Input window registers
+        # without RIDEV_DEVNOTIFY, so it never sees WM_INPUT_DEVICE_CHANGE).
+        #
+        # A bounded off-thread retry, not the device notification: a
+        # WM_INPUT_DEVICE_CHANGE would be delivered on the listener's own
+        # message-loop thread, and re-entering start() from there risks the
+        # second-listener-over-a-live-one hazard the _start_hid_listener
+        # docstring already documents. A retry on its own thread cannot.
+        self._hid_retry_stop = threading.Event()
+        self._hid_retry_thread: Optional[threading.Thread] = None
+        self._hid_retry_lock = threading.Lock()
         self._legacy_key_suppressor: Optional[
             legacy_key_suppressor_windows.LegacyKeySuppressor
         ] = None
@@ -287,7 +304,11 @@ class RC003App:
             self._logger.info("startup: Raw Input unavailable; buttons disabled: %s", exc)
             return
         except hid_identity.NoDevicePathFoundError:
-            self._logger.info("startup: no RC003 HID device path found; buttons unavailable")
+            self._logger.info(
+                "startup: no RC003 HID device path found; buttons unavailable "
+                "until it appears (retrying)"
+            )
+            self._arm_hid_enumeration_retry()
             return
         except hid_identity.AmbiguousDevicePathError as exc:
             self._logger.info(
@@ -348,6 +369,67 @@ class RC003App:
         except legacy_key_suppressor_windows.LegacyKeySuppressorUnavailableError as exc:
             self._logger.warning("startup: RC003 voice legacy-key guard unavailable: %s", exc)
             self._legacy_key_suppressor = None
+
+    #: How often to re-enumerate while the remote's HID collection is absent.
+    _HID_RETRY_INTERVAL = 2.0
+    #: Give up after this long. A remote that is genuinely gone should not
+    #: leave a thread re-enumerating forever; the honest end state is the old
+    #: one - buttons unavailable - reached deliberately rather than by omission.
+    _HID_RETRY_TIMEOUT = 60.0
+
+    def _arm_hid_enumeration_retry(self) -> None:
+        """Re-enumerate on a background thread until the device appears.
+
+        Guarded by ``_hid_retry_lock`` so the retry and ``_cleanup_once`` cannot
+        both believe they own the start, and it re-checks ``_hid_retry_stop``
+        immediately before touching ``_hid_listener`` so teardown can never be
+        raced by a listener appearing mid-shutdown.
+        """
+
+        with self._hid_retry_lock:
+            if self._hid_retry_thread is not None:
+                return
+            if self._hid_retry_stop.is_set():
+                return
+            thread = threading.Thread(
+                target=self._hid_enumeration_retry_loop,
+                name="rc003-hid-enum-retry",
+                daemon=True,
+            )
+            self._hid_retry_thread = thread
+        thread.start()
+
+    def _hid_enumeration_retry_loop(self) -> None:
+        deadline = time.monotonic() + self._HID_RETRY_TIMEOUT
+        try:
+            while not self._hid_retry_stop.wait(self._HID_RETRY_INTERVAL):
+                if time.monotonic() >= deadline:
+                    self._logger.info(
+                        "startup: RC003 HID device still absent after %.0fs; "
+                        "buttons unavailable",
+                        self._HID_RETRY_TIMEOUT,
+                    )
+                    return
+                if self._hid_retry_stop.is_set():
+                    return
+                try:
+                    self._start_hid_listener()
+                except Exception:
+                    # One failed attempt must not end the retry: the device can
+                    # enumerate mid-flight and the next tick is the one that
+                    # matters. Logged, not swallowed.
+                    self._logger.exception(
+                        "startup: RC003 HID enumeration retry failed; will retry"
+                    )
+                else:
+                    if self._hid_listener is not None:
+                        self._logger.info(
+                            "startup: RC003 HID device appeared; buttons recovered"
+                        )
+                        return
+        finally:
+            with self._hid_retry_lock:
+                self._hid_retry_thread = None
 
     def _start_hid_report_tap(self) -> None:
         """Start the upstream-derived tap for usages Windows drops.
@@ -521,6 +603,11 @@ class RC003App:
             await asyncio.to_thread(self._voice_trigger.close)
         except Exception:
             self._logger.exception("cleanup: closing the voice trigger failed")
+
+        # Stop the enumeration retry FIRST, and do not join it: a listener it
+        # started a moment ago is then still visible to the block below, and
+        # joining could block teardown for up to one retry interval.
+        self._hid_retry_stop.set()
 
         if self._hid_listener is not None:
             try:

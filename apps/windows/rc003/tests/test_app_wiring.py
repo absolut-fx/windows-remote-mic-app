@@ -793,6 +793,168 @@ class CrossThreadReconnectTests(_AppWiringTestCase):
         self.assertNotEqual(reconnect_calls[0], threading.main_thread())
 
 
+class _RetryFakeHidListener:
+    """Records that it was started, and on which device path.
+
+    Contract-only: the retry's job is to get a listener constructed and
+    started once the device appears, not to model Raw Input itself.
+
+    Named distinctly from the module's other ``_FakeHidListener`` (line ~70),
+    which takes no callback and would otherwise be shadowed by whichever
+    definition comes last.
+    """
+
+    instances: list["_RetryFakeHidListener"] = []
+
+    def __init__(self, on_button_event):
+        self.on_button_event = on_button_event
+        self.device_path = None
+        self.is_running = False
+        self.stopped = False
+        self.set_physical_bindings = None
+        self.set_raw_event_callback = None
+        _RetryFakeHidListener.instances.append(self)
+
+    def start(self, device_path):
+        self.device_path = device_path
+        self.is_running = True
+
+    def stop(self):
+        self.stopped = True
+        self.is_running = False
+
+
+class HidEnumerationRetryTests(_AppWiringTestCase):
+    """The remote's HID collection is not necessarily enumerated in the instant
+    the bridge starts - the common case right after a reboot, when the receiver
+    is still coming up.
+
+    Before the retry, ``NoDevicePathFoundError`` returned from
+    ``_start_hid_listener`` and the buttons were dead for the lifetime of the
+    process: there was no second call site, and the Raw Input window registers
+    without ``RIDEV_DEVNOTIFY`` so it never sees ``WM_INPUT_DEVICE_CHANGE``.
+    These tests pin the recovery, its bound, and that teardown can still stop it.
+    """
+
+    def setUp(self):
+        super().setUp()
+        _RetryFakeHidListener.instances = []
+        self.app._hid_listener = None
+        # Keep the retry fast and the tests deterministic.
+        self.app._HID_RETRY_INTERVAL = 0.01
+        self.app._HID_RETRY_TIMEOUT = 5.0
+        self.addCleanup(self._drain_retry)
+
+    def _drain_retry(self):
+        self.app._hid_retry_stop.set()
+        thread = self.app._hid_retry_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+
+    def _install(self, absent_calls):
+        """Enumerate fails ``absent_calls`` times, then reports one device."""
+        state = {"calls": 0}
+
+        def _enumerate():
+            state["calls"] += 1
+            if state["calls"] <= absent_calls:
+                raise app_module.hid_identity.NoDevicePathFoundError(
+                    "no RC003 HID device path"
+                )
+            return ["\\\\.\\hid#vid_0001"]
+
+        patches = [
+            mock.patch.object(
+                raw_input_windows, "enumerate_matching_device_paths", _enumerate
+            ),
+            mock.patch.object(
+                app_module.hid_identity,
+                "select_single_device_path",
+                lambda paths: paths[0],
+            ),
+            mock.patch.object(
+                app_module.raw_input_windows,
+                "RawInputButtonListener",
+                _RetryFakeHidListener,
+            ),
+            # The legacy-key guard is Windows-only and would install a real
+            # low-level hook; it is not what this test is about.
+            mock.patch.object(app_module, "legacy_key_suppressor_windows", None),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return state
+
+    def test_buttons_recover_when_the_device_appears_after_startup(self):
+        self._install(absent_calls=2)
+
+        self.app._start_hid_listener()
+
+        self.assertIsNone(
+            self.app._hid_listener,
+            "the first attempt has no device, so no listener may exist yet",
+        )
+        self.assertIsNotNone(
+            self.app._hid_retry_thread,
+            "an absent device must arm a retry, not end the search",
+        )
+
+        self._wait_for_listener()
+        self.assertIsNotNone(self.app._hid_listener, "buttons never recovered")
+        self.assertEqual(
+            self.app._hid_listener.device_path,
+            "\\\\.\\hid#vid_0001",
+            "the retry must bind the path it actually found",
+        )
+
+    def test_retry_gives_up_after_the_timeout_without_leaking_a_thread(self):
+        self._install(absent_calls=10**9)  # never appears
+        self.app._HID_RETRY_TIMEOUT = 0.05
+
+        self.app._start_hid_listener()
+
+        thread = self.app._hid_retry_thread
+        self.assertIsNotNone(thread)
+        thread.join(timeout=5.0)
+        self.assertFalse(
+            thread.is_alive(), "the retry must be bounded, not run forever"
+        )
+        self.assertIsNone(
+            self.app._hid_listener, "a device that never appears yields no listener"
+        )
+        self.assertIsNone(
+            self.app._hid_retry_thread,
+            "the retry must clear its own handle when it ends",
+        )
+
+    def test_teardown_stops_the_retry_before_a_device_appears(self):
+        self._install(absent_calls=10**9)
+        self.app._start_hid_listener()
+        self.assertIsNotNone(self.app._hid_retry_thread)
+
+        # What _cleanup_once does first.
+        self.app._hid_retry_stop.set()
+        thread = self.app._hid_retry_thread
+        thread.join(timeout=5.0)
+
+        self.assertFalse(thread.is_alive(), "teardown must not leave the retry running")
+        self.assertIsNone(
+            self.app._hid_listener,
+            "a retry must never start a listener after teardown has begun",
+        )
+
+    def _wait_for_listener(self, timeout=5.0):
+        import time as _time
+
+        deadline = _time.monotonic() + timeout
+        while _time.monotonic() < deadline:
+            if self.app._hid_listener is not None:
+                return
+            _time.sleep(0.01)
+        self.fail("the HID listener was never started by the retry")
+
+
 class VoiceTriggerCloseOffTheLoopTests(_AppWiringTestCase):
     """B3: the voice trigger's ``close()`` must not run on the event loop
     thread, and must not run while ``_voice_trigger_lock`` is held.
