@@ -15,6 +15,10 @@ from PyInstaller.archive.readers import ZlibArchiveReader
 
 target = sys.argv[1]
 MARKERS = [
+    # 5ec443c — characteristic cache fallback (the cold-start fix)
+    "characteristic step fallback: recovered",
+    "from the cached GATT table",
+    # f0c1e44 — HID enumeration retry
     "RC003 HID device appeared; buttons recovered",
     "RC003 HID device still absent after",
     "no RC003 HID device path found; buttons unavailable",
@@ -32,31 +36,49 @@ if target.lower().endswith(".exe"):
     target = candidate
 
 pyz = ZlibArchiveReader(target)
-code = pyz.extract("ovb_rc003.app")
-
-if not isinstance(code, types.CodeType):
-    import marshal
-
-    code = marshal.loads(code)
-
-strings = set()
 
 
-def walk(co):
-    for const in co.co_consts:
-        if isinstance(const, str):
-            strings.add(const)
-        elif isinstance(const, types.CodeType):
-            walk(const)
+def module_strings(module_name):
+    """Every string constant in one frozen module, or '' if it is not bundled."""
+    try:
+        code = pyz.extract(module_name)
+    except Exception:
+        return ""
+    if not isinstance(code, types.CodeType):
+        import marshal
+
+        code = marshal.loads(code)
+
+    collected = set()
+
+    def walk(co):
+        for const in co.co_consts:
+            if isinstance(const, str):
+                collected.add(const)
+            elif isinstance(const, types.CodeType):
+                walk(const)
+
+    walk(code)
+    return "\n".join(collected)
 
 
-walk(code)
+# A marker can live in any module - the HID retry is in app.py, the cold-start
+# characteristic fallback is in ble_transport_winrt.py. Searching one module
+# and reporting the rest as ABSENT is how this tool produced a false negative.
+MODULES = [
+    "ovb_rc003.app",
+    "ovb_rc003.ble_transport_winrt",
+    "ovb_rc003.connection_supervisor",
+    "ovb_rc003.voice_trigger",
+]
 
-# Substring, not equality: adjacent string literals are concatenated by the
-# compiler, so "no RC003 HID device path found; buttons unavailable" only ever
-# appears as part of the longer "... until it appears (retrying)" constant.
-all_text = "\n".join(strings)
+text_by_module = {name: module_strings(name) for name in MODULES}
+haystack = "\n".join(text_by_module.values())
 
 print("source: " + target)
 for marker in MARKERS:
-    print(("PRESENT " if marker in all_text else "ABSENT  ") + marker)
+    if marker in haystack:
+        where = next(n for n, t in text_by_module.items() if marker in t)
+        print(f"PRESENT  [{where}] {marker}")
+    else:
+        print("ABSENT   " + marker)
