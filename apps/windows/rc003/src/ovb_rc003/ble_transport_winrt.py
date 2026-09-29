@@ -523,13 +523,7 @@ class RC003BleSession:
             )
 
             for characteristic in (self._audio_characteristic, self._control_characteristic):
-                subscribe_status = await characteristic.write_client_characteristic_configuration_descriptor_async(  # noqa: E501
-                    winrt.cccd_value.NOTIFY
-                )
-                if subscribe_status != winrt.gatt_communication_status.SUCCESS:
-                    raise ConnectionError(
-                        f"subscribing to notifications failed: {subscribe_status}"
-                    )
+                await self._subscribe_notifications(characteristic, winrt)
 
             self._start_worker(my_generation)
             await self._write_tx(proto.GET_CAPABILITIES_V10)
@@ -539,6 +533,63 @@ class RC003BleSession:
                     f"BLE adapter is permanently unavailable: {exc!r}"
                 ) from exc
             raise
+
+    #: How many times a CCCD write is retried inside ONE connect attempt, and
+    #: how long to wait between them. See _subscribe_notifications.
+    _SUBSCRIBE_ATTEMPTS = 3
+    _SUBSCRIBE_RETRY_DELAY = 0.4
+
+    async def _subscribe_notifications(self, characteristic, winrt: WinRTModules) -> None:
+        """Write the CCCD, retrying a cold-transport failure in place.
+
+        MEASURED 2026-09-29. This was the last step in the connect chain with
+        no fallback, and it was killing attempts that the service and
+        characteristic fallbacks had already rescued:
+
+            13:51:45  characteristic fallback: recovered   (48 ms)
+            13:51:53  characteristic fallback: recovered   (32 ms)
+            13:52:00  characteristic fallback: recovered    (4 ms)
+            13:52:08  connection attempt failed: subscribing to notifications failed
+
+        Every GATT call this path makes to the wire hits the same cold-radio
+        UNREACHABLE flake: service (fixed, uuid-filtered fallback), then
+        characteristics (fixed, cached-GATT fallback), then this one.
+
+        A CCCD write has no free cached alternative to consult - it is a write,
+        and the point of it is to change the device's state. So the repair is a
+        bounded in-attempt retry, which is the same remedy the service-step
+        docstring already prescribes: "Re-trying is what eventually works: each
+        attempt nudges the link further along, which is why the app takes a few
+        goes to connect." Those few goes were costing whole attempts, backoff
+        included; here they cost milliseconds.
+
+        Only the non-SUCCESS branch is new, so no connect that already worked
+        changes behaviour, and exhausting the retries raises exactly the
+        ConnectionError that was raised before.
+        """
+        last_status = None
+        for attempt in range(1, self._SUBSCRIBE_ATTEMPTS + 1):
+            status = await characteristic.write_client_characteristic_configuration_descriptor_async(  # noqa: E501
+                winrt.cccd_value.NOTIFY
+            )
+            if status == winrt.gatt_communication_status.SUCCESS:
+                if attempt > 1:
+                    logging.getLogger(__name__).info(
+                        "subscribe retry: CCCD write succeeded on attempt %d/%d",
+                        attempt,
+                        self._SUBSCRIBE_ATTEMPTS,
+                    )
+                return
+            last_status = status
+            if attempt < self._SUBSCRIBE_ATTEMPTS:
+                logging.getLogger(__name__).info(
+                    "subscribe retry: CCCD write failed (%s), retrying %d/%d",
+                    status,
+                    attempt,
+                    self._SUBSCRIBE_ATTEMPTS,
+                )
+                await asyncio.sleep(self._SUBSCRIBE_RETRY_DELAY)
+        raise ConnectionError(f"subscribing to notifications failed: {last_status}")
 
     @staticmethod
     async def _require_characteristic(
