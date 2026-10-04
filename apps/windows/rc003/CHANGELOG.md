@@ -29,6 +29,31 @@
 
 ### 修复
 
+- **开机后第一次按键要等约 20 秒才有反应**：桥接进程是在设置窗口把整套 Qt/QML 界面建好
+  **之后**才启动的。实测 2026-10-04：`RC003SeamSettings` 与 `VoiceTyper` 两个登录任务相差
+  **1 ms** 同时触发（`pythonw` 12:11:40.965，`voicetyper` 12:11:40.966），但桥接进程直到
+  **19.8 s** 后才存在（12:12:00.789）——这 19.8 s 全部花在 `run_settings_window()` 构建
+  界面上：`_auto_launch_bridge()` 位于 `apply_runtime` 内部，而 `apply_runtime` 在
+  `engine.load()` 之后才被调用。桥接自身从进程启动到第一行日志只要 ~0.43 s
+  （12:12:00.789 → `startup: voice trigger transport ipc` 12:12:01.217），再花 4–5 s 完成
+  一次正常的 BLE 连接。
+
+  于是这段时间里按下麦克风键，**两边日志都不会留下任何痕迹**：桥接还没起来，`MIC_DOWN`
+  从未发出，VoiceTyper 自然什么都不记。**没有日志行不等于按键被忽略，只等于它从未被送达**——
+  这正是这条缝要消除的那种沉默。
+
+  现在在 `SettingsController` 构造之后、QML 引擎建立之前就启动桥接
+  （`qt_settings_app.py:2816`），让桥接的启动与界面构建**重叠**，而不是排在它后面。
+  `_auto_launch_bridge()` 因此改为幂等，`apply_runtime` 里原有的那次调用成为空操作；
+  “保存并启动桥接”按钮仍**直接**调用 `launch_bridge()`，不受该幂等守卫影响，否则用户手动
+  重启桥接的杠杆会被自己的守卫吞掉。
+
+  **未经端到端验证**：期望省下这 19.8 s 中的大部分，但这需要在真实登录下测量——本次只做到
+  单元层（4 个测试，各自用一个能失败的变异证明过）与全模块
+  `Ran 144 tests — OK`。**无需重新构建或安装**：`RC003SeamSettings` 的动作是
+  `runtime\run_settings.py`，它把 `PYTHONPATH` 与 `sys.path` 都钉死在本仓库的 `src` 上，
+  并在导入到别的树时拒绝启动——所以下一次登录跑的就是这份源码。
+
 - **投递日志对 `ipc` 说了假话**：`voice host shortcut sent: key_up ralt+f5 via ipc` 里那个
   和弦从未上线——`IpcTrigger.notify` 只发送 kind 与 `seq`，热键由主机自己解析。现在两种
   传输各自声明 `delivers_tokens`，`ipc` 行改为

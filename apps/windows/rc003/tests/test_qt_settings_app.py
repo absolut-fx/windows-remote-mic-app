@@ -598,6 +598,41 @@ class SettingsControllerTests(unittest.TestCase):
         fake_launch.assert_not_called()
         self.assertTrue(controller._bridge_launch_ok)
 
+    def test_the_auto_launch_is_idempotent(self):
+        # The logon path calls this early (before the QML engine) and
+        # apply_runtime calls it again; only the first may spawn a bridge.
+        controller, _ = self._make_controller()
+        fake_result = bridge_launcher.LaunchResult(
+            outcome=bridge_launcher.LaunchOutcome.STARTED,
+            command=("exe",),
+            exit_code=0,
+        )
+        with mock.patch.object(
+            bridge_launcher, "launch_bridge", return_value=fake_result
+        ) as fake_launch:
+            controller._auto_launch_bridge()
+            controller._auto_launch_bridge()
+            controller._auto_launch_bridge()
+        self.assertEqual(fake_launch.call_count, 1)
+
+    def test_save_and_launch_still_spawns_after_an_auto_launch(self):
+        # saveAndLaunch is the user's explicit restart lever and must NOT be
+        # blocked by the auto-launch's idempotence guard - it calls
+        # launch_bridge() directly rather than going through
+        # _auto_launch_bridge, and this pins that.
+        controller, _ = self._make_controller()
+        fake_result = bridge_launcher.LaunchResult(
+            outcome=bridge_launcher.LaunchOutcome.STARTED,
+            command=("exe",),
+            exit_code=0,
+        )
+        with mock.patch.object(
+            bridge_launcher, "launch_bridge", return_value=fake_result
+        ) as fake_launch:
+            controller._auto_launch_bridge()
+            controller.saveAndLaunch()
+        self.assertEqual(fake_launch.call_count, 2)
+
     def test_the_boot_close_explanation_changes_when_the_tray_is_turned_off(self):
         controller, _ = self._make_controller(launched_at_logon=True)
         controller.setClosePanelAfterBoot(True)
@@ -1790,6 +1825,104 @@ class RunSettingsWindowShutdownCoverageTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 0)
         shutdown_spy.assert_called()
+
+    def test_the_bridge_is_spawned_before_the_qml_engine_is_built(self):
+        """The logon delay fix: spawn the bridge BEFORE ``engine.load()``.
+
+        MEASURED 2026-10-04. At logon the tray app and VoiceTyper start 1 ms
+        apart, but the bridge process did not exist for a further **19.8 s** -
+        all of it spent building this window's Qt/QML UI before ``apply_runtime``
+        reached ``_auto_launch_bridge``. So the first press had nothing to talk
+        to. The launch now happens right after the controller is constructed.
+
+        This asserts the ORDER, not merely that both happened: the whole point
+        is that the bridge's start-up overlaps the UI's instead of queueing
+        behind it. Moving the call back into ``apply_runtime`` (i.e. after
+        ``engine.load``) is the regression this catches.
+        """
+        order = []
+        fake_classes = self._fake_classes(root_objects=[object()], exec_return=0)
+
+        base_engine = fake_classes["QQmlApplicationEngine"]
+
+        class _OrderedEngine(base_engine):
+            def load(self, url):
+                order.append("engine.load")
+                return super().load(url)
+
+        fake_classes["QQmlApplicationEngine"] = _OrderedEngine
+
+        def _record_launch(*args, **kwargs):
+            order.append("launch_bridge")
+            return bridge_launcher.LaunchResult(
+                outcome=bridge_launcher.LaunchOutcome.STARTED,
+                command=("exe",),
+                exit_code=0,
+            )
+
+        with mock.patch.object(
+            qt_settings_app, "_load_qt_classes", return_value=fake_classes
+        ), mock.patch.object(
+            bridge_launcher, "launch_bridge", side_effect=_record_launch
+        ):
+            qt_settings_app.run_settings_window()
+
+        self.assertIn("launch_bridge", order, "the bridge was never spawned")
+        self.assertIn("engine.load", order, "the engine was never loaded")
+        self.assertLess(
+            order.index("launch_bridge"),
+            order.index("engine.load"),
+            "the bridge must be spawned BEFORE the QML engine is built - "
+            f"observed order was {order}",
+        )
+
+    def test_the_early_launch_does_not_spawn_the_bridge_twice(self):
+        """The early call and the ``apply_runtime`` call are both present.
+
+        ``_auto_launch_bridge`` is idempotent, so the second call must not
+        spawn a second bridge. Asserting ``call_count == 1`` is the whole
+        subject: ``assert_called()`` alone would pass with two spawns.
+
+        The root window must be a stand-in that actually HAS
+        ``installEventFilter``. With a bare ``object()`` - as the sibling
+        tests use - ``apply_runtime`` raises AttributeError at
+        ``install_window_event_filter`` and swallows it, so it never reaches
+        its own ``_auto_launch_bridge()`` at :913. The second call would then
+        never happen, and this test would report ``1`` whether or not the
+        guard existed: it would pass against the very double-spawn it exists
+        to catch. Verified by removing the guard from a copy of the source -
+        the count becomes 2 and this assertion fails.
+        """
+
+        class _RootWindow:
+            # Exactly the surface apply_runtime touches on the window.
+            def installEventFilter(self, _filter) -> None:
+                pass
+
+            def hide(self) -> None:
+                pass
+
+        fake_classes = self._fake_classes(
+            root_objects=[_RootWindow()], exec_return=0
+        )
+        fake_result = bridge_launcher.LaunchResult(
+            outcome=bridge_launcher.LaunchOutcome.STARTED,
+            command=("exe",),
+            exit_code=0,
+        )
+        with mock.patch.object(
+            qt_settings_app, "_load_qt_classes", return_value=fake_classes
+        ), mock.patch.object(
+            bridge_launcher, "launch_bridge", return_value=fake_result
+        ) as fake_launch:
+            qt_settings_app.run_settings_window()
+
+        self.assertEqual(
+            fake_launch.call_count,
+            1,
+            "the bridge must be spawned exactly once across the early call "
+            "and the apply_runtime call",
+        )
         self.assertEqual(len(qt_settings_app._diagnostics_threads), 0)
 
 

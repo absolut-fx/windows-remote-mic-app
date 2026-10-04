@@ -804,6 +804,10 @@ def _load_qt_classes() -> dict:
             # has been attempted yet" is not a failure - and the boot-close
             # policy only ever reads it after that method has run.
             self._bridge_launch_ok: bool = True
+            # Written by _auto_launch_bridge; makes the launch idempotent so
+            # the early logon pre-launch (see ``run()``) and the call from
+            # ``apply_runtime`` cannot both spawn a bridge.
+            self._bridge_autolaunch_done: bool = False
 
             self._tray_enabled: bool = bool(
                 self._config.get("tray_enabled", True)
@@ -920,7 +924,15 @@ def _load_qt_classes() -> dict:
             whatever is currently on disk for the device profile / output
             endpoint. DJI Mic 2 is excluded because it uses the Windows
             default capture device and never needs the RC003 bridge.
+
+            Idempotent: the logon path calls this from ``run()`` *before* the
+            QML engine is built (see the measurement in that call site), and
+            ``apply_runtime`` calls it again once the window exists. Only the
+            first call may spawn anything.
             """
+            if self._bridge_autolaunch_done:
+                return
+            self._bridge_autolaunch_done = True
             if self._selected_device_id() == device_catalog.DJI_MIC_2_ID:
                 self._set_launch_status(
                     "DJI Mic 2 使用 Windows 系统录音输入，不启动 RC003 BLE/HID/ATVV 桥。"
@@ -2783,6 +2795,30 @@ def run_settings_window(*, launched_at_logon: bool = False) -> int:
 
     model = ButtonMappingModel()
     controller = SettingsController(model, launched_at_logon=launched_at_logon)
+    # Spawn the bridge BEFORE the QML engine is built, not from
+    # ``apply_runtime`` (which only runs after ``engine.load``).
+    #
+    # MEASURED 2026-10-04, from process start times + both apps' own logs. The
+    # logon task and VoiceTyper's task fire together (pythonw 12:11:40.965,
+    # voicetyper 12:11:40.966 - 1 ms apart), but the bridge process did not
+    # exist until 12:12:00.789: **19.8 s** spent building this window's Qt/QML
+    # UI before ``apply_runtime`` reached ``_auto_launch_bridge``. The bridge
+    # itself needs only ~0.43 s from process start to its first log line
+    # (12:12:00.789 -> ``startup: voice trigger transport ipc`` at
+    # 12:12:01.217), and it then needs a further 4-5 s for a healthy BLE
+    # connect. So the user's first press had nothing to talk to for ~20 s.
+    #
+    # Launching here lets the bridge's start-up overlap the UI's instead of
+    # following it. ``_auto_launch_bridge`` is idempotent, so the call from
+    # ``apply_runtime`` is now a no-op; the launch status it sets is a plain
+    # property, so QML reads the value when it binds even though the signal
+    # fires before the engine exists.
+    try:
+        controller._auto_launch_bridge()
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "logon: early bridge launch failed - apply_runtime will not retry"
+        )
     diagnostics_controller = DiagnosticsController(controller, config.config_root())
 
     # XRBM-035 RETRY 1 P2: DiagnosticsController's own __init__() (just
