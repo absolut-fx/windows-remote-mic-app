@@ -1722,6 +1722,29 @@ class RunSettingsWindowShutdownCoverageTests(unittest.TestCase):
         self._env_patch.start()
         qt_settings_app._diagnostics_shutdown_event.clear()
 
+        # A REAL application object must exist before any real QtWidgets call.
+        #
+        # MEASURED 2026-10-04. Running this class on its own used to die with
+        # an access violation (0xC0000005) on its FIRST, pre-existing test,
+        # inside QSystemTrayIcon.isSystemTrayAvailable() - reached through
+        # tray_icon._ensure_qtwidgets(), which imports the REAL PySide6, while
+        # this harness fakes QApplication/QGuiApplication in _load_qt_classes.
+        # Real Qt therefore had no application object at all, and the first
+        # call that needed the platform layer faulted. It only reproduced in
+        # isolation: in the full-module run an earlier test happens to have
+        # created one, so the same call returned False cleanly. That is also
+        # why the segfault was easy to misread as a regression - see
+        # _live/_seg_attrib.py, which showed a PRISTINE checkout crashing
+        # identically.
+        #
+        # Creating it here is idempotent (instance() returns the existing one
+        # during a full-module run) and keeps the tray path REAL - with an
+        # offscreen app it reports "system tray unavailable" and
+        # _apply_tray_to_runtime still executes in full, which is what this
+        # class is supposed to exercise.
+        gui_app_cls = qt_settings_app._load_qt_classes()["QGuiApplication"]
+        self._gui_app = gui_app_cls.instance() or gui_app_cls([])
+
     def tearDown(self):
         qt_settings_app._diagnostics_shutdown_event.clear()
         self._env_patch.stop()
