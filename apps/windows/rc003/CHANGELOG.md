@@ -29,6 +29,51 @@
 
 ### 修复
 
+- **连接几乎从不成功：99% 的尝试死在同一个 GATT 调用上，而那里本来就有过一个能用的回退**：
+  六个轮转日志（2026-09-27 → 10-29）里 `ATVV characteristic not found … (UNREACHABLE (1))`
+  **4,714 次**，`voice capabilities received`（即真正连上）**45 次**；10-06、10-08、10-13
+  三天一次都没连上（654 / 708 / 186 次失败）。10-29 当天 10:12:58 登录、13:33:56 才第一次
+  连上，中间 3 小时 21 分钟里遥控器是死的。
+
+  失败形状每次都一样，而且**不是设备不在**：同一次尝试里 `populate step` 用
+  `get_gatt_services_async()`（未缓存的完整枚举）在 ~110 ms 内 `SUCCESS` 拿到 9 个服务；
+  随后 `service step` 的 UUID 过滤查询 `UNREACHABLE` 7.7 s，紧接着
+  `service step fallback` 从同一次枚举里 0 ms 找回服务；再随后 `characteristic step`
+  `UNREACHABLE` 7.7 s、`found=[]`，**这里没有回退**，于是整次尝试被丢弃。三个特征 + 两次
+  CCCD 重试各 7.7 s，约 38 s，而一次尝试的预算只有 20 s——这正是
+  `exceeded its 20s budget at stage=before-characteristics` 那 10 行的来历。
+
+  现在 `_require_characteristic` 在 UNCACHED 查询失败后回退到 CACHED 表（`5ec443c` 的做法），
+  但**比 5ec443c 更窄**：只在 `UNREACHABLE`（传输没起来）或 `SUCCESS` 但表里没有该 UUID
+  （缓存不完整）时回退；`ACCESS_DENIED` / `PROTOCOL_ERROR` 是权限与协议的判决，缓存读不出
+  答案，从缓存里答会把一个清楚的失败变成一个以后才浮现的糊涂失败。
+
+  **2026-09-29 撤销它的理由，逐条都不成立了。** 当时的理由是「陈旧缓存可能悄悄给错特征表，
+  于是静默地订阅错对象，比它省下的慢更糟」。三点回应，只有第三点是新证据：
+  ① 这里的缓存不是几天前的——`connect()` 在它之前刚刚用未缓存的全量枚举刷新过，而日志显示
+  每一次失败尝试里那一步都成功；
+  ② 订阅错不可能静默——`atvv_session.handle_control` 对非 16 kHz 的 CAPS 直接抛
+  `UnsupportedSampleRateError`，而 `GET_CAPABILITIES_V10` 就在 `connect()` 末尾写出，
+  错的表会让连接当场失败。这条依赖现在**写在测试文件里**，删掉那道闸门会立刻让测试红；
+  ③ 不装它的代价是量出来的：4,714 比 45，和三天零连接。
+
+  测试：新增 10 个（回退生效、健康连接不碰缓存、缓存不完整也回退、两边都没有仍抛错、
+  `ACCESS_DENIED` 不许走缓存、冷线先读缓存并跳过线、冷线在缓存答不出时仍问线、
+  `UNREACHABLE` 把这次尝试标记为冷、健康线路不置冷标志、16 kHz 闸门仍在），删掉原来的
+  `test_the_cached_gatt_fallback_is_absent_from_the_source` 墓碑——它存在的目的就是不让人
+  做这件事，现在决定反过来了，所以它必须变成正面断言而不是被删掉。变异 8 个全部按预期：
+  7 个被对应测试抓到，第 8 个是**对照**（只改日志标签，无断言引用它），必须存活——它存活
+  才说明这套变异检查不是一律报「抓到」。全模块 `Ran 16 tests — OK`；全套
+  `Ran 1399 tests — OK (skipped=9)`，144.7 s。
+
+  **已在真实硬件上跑过，并且已经是登录路径**：2026-10-29 14:22 一次按键走通整条缝
+  （`capture source: remote (RC003)` → `CABLE Output` → 2,099 ms）；14:49 用
+  `OVB_FORCE_COLD_WIRE=1` 强制冷线，特征全部取自 CACHED 表，按键仍然打出 **22 个字**
+  （ASR 495 ms + 注入 135 ms）——撤销理由里「静默订阅错对象」这条因此是量出来的否定。
+  15:06 起 `RC003SeamSettingsWork` 指向这棵工作副本并带登录触发器，`RC003SeamSettings`
+  被停用但定义原样保留；两套并存，`switch_seam.cmd original` 一条命令即可回滚。
+  仍未测到的是**真实 7.7 s `UNREACHABLE`** 那一段：14:49 是模拟冷线，不是等出来的超时。
+
 - **开机后第一次按键要等约 20 秒才有反应**：桥接进程是在设置窗口把整套 Qt/QML 界面建好
   **之后**才启动的。实测 2026-10-04：`RC003SeamSettings` 与 `VoiceTyper` 两个登录任务相差
   **1 ms** 同时触发（`pythonw` 12:11:40.965，`voicetyper` 12:11:40.966），但桥接进程直到

@@ -66,35 +66,273 @@ class _LoopOwningTestCase(unittest.TestCase):
         return captured
 
 
-class CharacteristicCacheFallbackRemoved(unittest.TestCase):
-    """Tombstone: the cached-GATT characteristic fallback (5ec443c) is reverted.
+class _CacheModeAwareService:
+    """A service whose answer depends on the cache mode it is asked with.
 
-    Kept in the suite so the decision is visible where a future change would
-    hit it, not only in a commit message. It measured well - 12-14 s failures
-    recovered in 4-48 ms, three for three on hardware - and was removed
-    anyway, because it contradicted the documented reason the characteristic
-    query uses UNCACHED: a stale or incomplete Windows GATT cache can hide the
-    ATVV characteristics, so a cache fallback can hand back an outdated table
-    and mis-subscribe silently.
-
-    Later evidence made the speed unnecessary anyway: the bridge connects
-    3.6 s after the device announces itself ("RC003 is awake" 13:52:26.408 ->
-    capabilities 13:52:31.288), and the first-press delay is the device's own
-    wake time, not this call.
+    The shared fake ignores ``cache_mode`` and always reports SUCCESS, which is
+    why the fallback could not be tested against it: a test built on that fake
+    would pass with the fallback deleted, because the *first* query would have
+    returned the characteristic. This one refuses the wire query and answers the
+    cached one, which is the shape measured on 2026-10-29.
     """
 
-    def test_the_cached_gatt_fallback_is_absent_from_the_source(self):
-        import inspect
+    def __init__(self, uncached_status, uncached, cached_status, cached):
+        from tests.fakes.fake_winrt import (
+            FakeGattCharacteristicsResult,
+            FakeGattCommunicationStatus,
+        )
 
-        source = inspect.getsource(
-            ble_transport_winrt.RC003BleSession._require_characteristic
+        self._result = FakeGattCharacteristicsResult
+        self._status = FakeGattCommunicationStatus
+        self._answers = {
+            UNCACHED: (uncached_status, uncached),
+            CACHED: (cached_status, cached),
+        }
+        self.modes_asked: list[int] = []
+
+    async def get_characteristics_with_cache_mode_async(self, cache_mode):
+        self.modes_asked.append(cache_mode)
+        status, characteristics = self._answers[cache_mode]
+        return self._result(status, list(characteristics))
+
+
+def _characteristic(characteristic_uuid):
+    from tests.fakes.fake_winrt import FakeGattCharacteristic
+
+    import uuid as _uuid
+
+    return FakeGattCharacteristic(_uuid.UUID(characteristic_uuid), on_write=None)
+
+
+class CharacteristicCacheFallbackTests(_LoopOwningTestCase):
+    """A cold UNCACHED characteristic query falls back to the cached table.
+
+    **Decision reversed 2026-10-29.** This class used to be
+    ``CharacteristicCacheFallbackRemoved``: a tombstone asserting that
+    ``bluetooth_cache_mode.CACHED`` never appeared in ``_require_characteristic``,
+    left behind when 5ec443c was reverted by 383f75b. The reason for that revert
+    was that a stale cache could hand back an outdated table and mis-subscribe
+    silently. Three things answered it:
+
+    1. the cache is refreshed on the same attempt - ``connect()`` calls the full
+       uncached ``get_gatt_services_async()`` immediately before this, and in the
+       2026-10-29 production logs that call succeeded with 9 services in ~110 ms
+       on every failing attempt;
+    2. a mis-subscribe cannot be silent - ``atvv_session`` rejects any CAPS
+       payload that is not 16 kHz, and that gate is pinned below, in this file,
+       because the safety of this fallback now depends on it;
+    3. the cost was measured: six rotated bridge logs, 2026-09-27 -> 10-29,
+       **4,714** ``ATVV characteristic not found ... (UNREACHABLE (1))``
+       failures against **45** successful connects, and three days on which the
+       remote never connected at all.
+
+    Each test is built so that deleting the fallback, or asking the cache with
+    the wrong mode, makes it fail.
+    """
+
+    def _session(self, env):
+        return ble_transport_winrt.RC003BleSession(
+            winrt=env.build_winrt_modules(),
+            loop=self._loop,
+            on_pcm_frame=lambda samples: None,
         )
-        self.assertNotIn(
-            "bluetooth_cache_mode.CACHED",
-            source,
-            "the CACHED GATT fallback is reverted; if this fails the revert was "
-            "undone and the stale-cache mis-subscribe risk is back",
+
+    def _require(self, service, characteristic_uuid, env, session=None):
+        # An instance, not the class: _require_characteristic reads and sets
+        # ``_wire_is_cold`` on the session now.
+        session = session or self._session(env)
+        return self._run(
+            session._require_characteristic(
+                service, characteristic_uuid, env.build_winrt_modules()
+            )
         )
+
+    def test_a_cold_uncached_query_recovers_from_the_cached_table(self):
+        env = fake_winrt.FakeWinRTEnvironment()
+        wanted = "ab5e0002-5a21-4f05-bc7d-af01f617b664"
+        service = _CacheModeAwareService(
+            uncached_status=UNREACHABLE, uncached=[],
+            cached_status=SUCCESS, cached=[_characteristic(wanted)],
+        )
+        captured = self._capture()
+
+        result = self._require(service, wanted, env)
+
+        self.assertEqual(wanted, str(result.uuid))
+        self.assertEqual(
+            [UNCACHED, CACHED], service.modes_asked,
+            "the wire query must be tried first, then the cache - in that order",
+        )
+        self.assertTrue(
+            [m for m in captured if "recovered from the CACHED GATT table" in m],
+            f"a recovery must be visible in the log; captured: {captured!r}",
+        )
+
+    def test_a_healthy_connect_never_asks_the_cache(self):
+        env = fake_winrt.FakeWinRTEnvironment()
+        wanted = "ab5e0002-5a21-4f05-bc7d-af01f617b664"
+        service = _CacheModeAwareService(
+            uncached_status=SUCCESS, uncached=[_characteristic(wanted)],
+            cached_status=SUCCESS, cached=[],
+        )
+
+        result = self._require(service, wanted, env)
+
+        self.assertEqual(wanted, str(result.uuid))
+        self.assertEqual(
+            [UNCACHED], service.modes_asked,
+            "a connect that already works must not change behaviour",
+        )
+
+    def test_an_incomplete_uncached_table_also_falls_back(self):
+        """SUCCESS with the UUID missing is the 'incomplete cache' case.
+
+        Distinct from UNREACHABLE - the transport answered - and it is the one
+        the old code reported as 'status SUCCESS but returned [...]'.
+        """
+        env = fake_winrt.FakeWinRTEnvironment()
+        wanted = "ab5e0002-5a21-4f05-bc7d-af01f617b664"
+        service = _CacheModeAwareService(
+            uncached_status=SUCCESS, uncached=[],
+            cached_status=SUCCESS, cached=[_characteristic(wanted)],
+        )
+
+        result = self._require(service, wanted, env)
+
+        self.assertEqual(wanted, str(result.uuid))
+
+    def test_a_table_that_lacks_the_uuid_in_both_modes_still_raises(self):
+        env = fake_winrt.FakeWinRTEnvironment()
+        wanted = "ab5e0002-5a21-4f05-bc7d-af01f617b664"
+        service = _CacheModeAwareService(
+            uncached_status=UNREACHABLE, uncached=[],
+            cached_status=UNREACHABLE, cached=[],
+        )
+
+        with self.assertRaises(ConnectionError) as ctx:
+            self._require(service, wanted, env)
+
+        message = str(ctx.exception)
+        self.assertIn("ATVV characteristic not found", message)
+        self.assertIn("uncached", message)
+        self.assertIn("cached", message)
+
+    def test_access_denied_does_not_consult_the_cache(self):
+        """A permission verdict is not something a cache read can cure.
+
+        Answering it from the cache would subscribe to characteristics this
+        process is not allowed to write, and the failure would resurface later
+        as a silent one - the exact trade this fallback is not allowed to make.
+        """
+        env = fake_winrt.FakeWinRTEnvironment()
+        wanted = "ab5e0002-5a21-4f05-bc7d-af01f617b664"
+        denied = fake_winrt.FakeGattCommunicationStatus.ACCESS_DENIED
+        service = _CacheModeAwareService(
+            uncached_status=denied, uncached=[],
+            cached_status=SUCCESS, cached=[_characteristic(wanted)],
+        )
+
+        with self.assertRaises(ConnectionError):
+            self._require(service, wanted, env)
+
+        self.assertEqual(
+            [UNCACHED], service.modes_asked,
+            "ACCESS_DENIED must not be papered over with a cached table",
+        )
+
+    def test_a_cold_wire_reads_the_cache_first_and_skips_the_wire(self):
+        """The half that actually rescues the connect.
+
+        A fallback that only runs *after* each 7.7 s timeout rescues every call
+        and still loses the attempt: three lookups at 7.7 s each is ~23 s against
+        a 20 s budget. Once the wire has answered UNREACHABLE, the remaining
+        lookups must not ask it again.
+        """
+        env = fake_winrt.FakeWinRTEnvironment()
+        wanted = "ab5e0002-5a21-4f05-bc7d-af01f617b664"
+        service = _CacheModeAwareService(
+            uncached_status=UNREACHABLE, uncached=[],
+            cached_status=SUCCESS, cached=[_characteristic(wanted)],
+        )
+        session = self._session(env)
+        session._wire_is_cold = True
+
+        result = self._require(service, wanted, env, session=session)
+
+        self.assertEqual(wanted, str(result.uuid))
+        self.assertEqual(
+            [CACHED], service.modes_asked,
+            "a cold wire must not be asked again inside the same attempt",
+        )
+
+    def test_a_cold_wire_still_asks_the_wire_when_the_cache_cannot_answer(self):
+        """Cold is a preference, not a refusal: the error must name the device."""
+        env = fake_winrt.FakeWinRTEnvironment()
+        wanted = "ab5e0002-5a21-4f05-bc7d-af01f617b664"
+        service = _CacheModeAwareService(
+            uncached_status=SUCCESS, uncached=[_characteristic(wanted)],
+            cached_status=SUCCESS, cached=[],
+        )
+        session = self._session(env)
+        session._wire_is_cold = True
+
+        result = self._require(service, wanted, env, session=session)
+
+        self.assertEqual(wanted, str(result.uuid))
+        self.assertEqual([CACHED, UNCACHED], service.modes_asked)
+
+    def test_an_unreachable_wire_marks_the_attempt_cold(self):
+        env = fake_winrt.FakeWinRTEnvironment()
+        wanted = "ab5e0002-5a21-4f05-bc7d-af01f617b664"
+        service = _CacheModeAwareService(
+            uncached_status=UNREACHABLE, uncached=[],
+            cached_status=UNREACHABLE, cached=[],
+        )
+        session = self._session(env)
+
+        with self.assertRaises(ConnectionError):
+            self._require(service, wanted, env, session=session)
+
+        self.assertTrue(
+            session._wire_is_cold,
+            "a UNREACHABLE wire must be remembered for the rest of the attempt",
+        )
+
+    def test_a_healthy_wire_never_sets_the_cold_flag(self):
+        env = fake_winrt.FakeWinRTEnvironment()
+        wanted = "ab5e0002-5a21-4f05-bc7d-af01f617b664"
+        service = _CacheModeAwareService(
+            uncached_status=SUCCESS, uncached=[_characteristic(wanted)],
+            cached_status=SUCCESS, cached=[],
+        )
+        session = self._session(env)
+
+        self._require(service, wanted, env, session=session)
+
+        self.assertFalse(session._wire_is_cold)
+
+    def test_the_caps_gate_that_makes_the_fallback_safe_still_rejects_8khz(self):
+        """The dependency that licenses the fallback above.
+
+        ``atvv_session.handle_control`` already has its own test for this; it is
+        repeated here in miniature so that the two facts sit in one file. If
+        this gate is ever removed, a cached table that hands back the wrong
+        characteristic stops failing loudly, and the fallback becomes the silent
+        mis-subscribe the 2026-09-29 revert was afraid of.
+        """
+        from ovb_rc003 import atvv_session, atvv_protocol
+
+        session = atvv_session.ATVVSession()
+        # version 0x0100, codecs=0x01 (8 kHz only), interaction=0x03,
+        # frame_size=120. The protocol derives sample_rate from the codec.
+        eight_khz = bytes([atvv_protocol.OPCODE_CAPS, 0x01, 0x00, 0x01, 0x03, 0x00, 0x78])
+        with self.assertRaises(atvv_session.UnsupportedSampleRateError):
+            session.handle_control(eight_khz)
+
+        sixteen_khz = bytes([atvv_protocol.OPCODE_CAPS, 0x01, 0x00, 0x03, 0x03, 0x00, 0x78])
+        event = session.handle_control(sixteen_khz)
+        self.assertEqual(16000.0, event.capabilities.sample_rate)
+
 
 
 class SubscribeRetryTests(_LoopOwningTestCase):

@@ -88,6 +88,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import queue
 import threading
 import time
@@ -376,6 +377,11 @@ class RC003BleSession:
         # Gates send_mic_open_threadsafe()'s scheduled write - see that
         # method's docstring.
         self._closing = False
+        #: True once a wire query in the CURRENT attempt has answered
+        #: UNREACHABLE. Read by _require_characteristic, reset at the top of
+        #: connect(). Declared here so the attribute exists for callers that
+        #: reach _require_characteristic without a connect (tests do).
+        self._wire_is_cold = False
         # Every MIC_OPEN write task send_mic_open_threadsafe() schedules,
         # tracked so close() can cancel/await any still in-flight one before
         # touching GATT resources (XRBM-018 RETRY 1 P1 #3) - see
@@ -455,6 +461,25 @@ class RC003BleSession:
             # 'ble_transport_winrt: populate step status=' lines.
             _log = logging.getLogger(__name__)
             _attempt_started = time.perf_counter()
+            # Per-attempt, and reset here rather than in __init__: a session
+            # outlives a failed connect, so a cold radio must not poison the
+            # next attempt. Set when a wire query answers UNREACHABLE - see the
+            # service step below and _require_characteristic.
+            self._wire_is_cold = False
+            # Diagnostic gate, same shape as OVB_DISABLE_FRIDA_TAP. A cold radio
+            # cannot be summoned on demand - it needs the device to have slept -
+            # so the only way to exercise the cache-first path against real
+            # WinRT on demand is to declare the wire cold and see whether the
+            # cached characteristic objects are actually usable for CCCD writes
+            # and notifications. That is the exact risk the 2026-09-29 revert
+            # named, and it cannot be answered by a fake.
+            if os.environ.get("OVB_FORCE_COLD_WIRE") == "1":
+                self._wire_is_cold = True
+                _log.warning(
+                    "OVB_FORCE_COLD_WIRE=1: treating the wire as cold for this "
+                    "attempt; every characteristic lookup will read the CACHED "
+                    "table first"
+                )
             _started = time.perf_counter()
             populate_result = await self._device.get_gatt_services_async()
             _populate_status = populate_result.status
@@ -499,6 +524,23 @@ class RC003BleSession:
                 self._service = _service_from_enumeration(
                     populate_result, service_uuid, _log
                 )
+                # MEASURED 2026-10-29, from the 4,714 failed attempts: the wire
+                # does not come back inside one attempt. The service query times
+                # out at 7.7 s and the next characteristic query times out at
+                # another 7.7 s, so the three lookups below would cost ~23 s on
+                # their own and blow the 20 s budget at line 523 - with the
+                # cache recovery in place and still no connection. Once the wire
+                # has answered UNREACHABLE, stop asking it for the rest of this
+                # attempt: ``get_gatt_services_async()`` above already refreshed
+                # the local table on this very attempt, so the cache is the
+                # better source, not the staler one.
+                if _service_status == winrt.gatt_communication_status.UNREACHABLE:
+                    self._wire_is_cold = True
+                    _log.info(
+                        "service step status=UNREACHABLE: the wire is cold for "
+                        "this attempt; the characteristic lookups will read the "
+                        "CACHED table first"
+                    )
             if self._service is None:
                 raise ConnectionError(
                     f"ATVV voice service not found on this device ("
@@ -639,17 +681,22 @@ class RC003BleSession:
         raise ConnectionError(f"subscribing to notifications failed: {last_status}")
 
     @staticmethod
-    async def _require_characteristic(
-        service, characteristic_uuid: str, winrt: WinRTModules
+    async def _query_characteristic(
+        service, parsed_uuid: uuid.UUID, cache_mode, winrt: WinRTModules, mode_label: str
     ):
-        parsed_uuid = uuid.UUID(characteristic_uuid)
-        # Enumerate the service's full characteristic table with UNCACHED
-        # (the exact-UUID lookup can return an empty/unsuccessful result when
-        # the per-service GATT cache is incomplete) and match on the UUID.
+        """One characteristic-table query.
+
+        Returns ``(match-or-None, status, status-label, found-uuids)``. A query
+        that reports SUCCESS but does not contain the wanted UUID returns
+        ``None`` too - that is the "incomplete cache" case, and it is a
+        different fact from a transport failure, so both are reported rather
+        than conflated. The raw status is returned as well as its label
+        because the caller branches on the *enum*: ``_status_name`` degrades to
+        ``UNKNOWN(n)`` whenever the projection cannot resolve a name, and a
+        decision made by string-matching that would silently stop working.
+        """
         _started = time.perf_counter()
-        result = await service.get_characteristics_with_cache_mode_async(
-            winrt.bluetooth_cache_mode.UNCACHED
-        )
+        result = await service.get_characteristics_with_cache_mode_async(cache_mode)
         # RECONNECT DIAGNOSTIC: the same reason as the populate/service step
         # lines in connect(), applied to the third GATT call. When a connect
         # attempt dies on "ATVV characteristic not found", the status alone
@@ -660,6 +707,10 @@ class RC003BleSession:
         # what came back, so a production line answers that question without
         # a rebuild. The elapsed_ms field also shows whether this call is
         # subject to the same cold-radio delay as the service query above.
+        #
+        # ``mode`` was added 2026-10-29: this function is now called twice on
+        # a cold connect, and two identical lines with different elapsed times
+        # cannot be told apart without it.
         _status = result.status
         _status_label = _status_name(winrt, _status)
         _found = [
@@ -667,45 +718,124 @@ class RC003BleSession:
             for c in list(getattr(result, "characteristics", None) or [])
         ]
         logging.getLogger(__name__).info(
-            "characteristic step status=%s (%s) characteristics_count=%d "
+            "characteristic step status=%s (%s) mode=%s characteristics_count=%d "
             "wanted=%s found=%s elapsed_ms=%.1f",
-            _status_label, int(_status), len(_found),
+            _status_label, int(_status), mode_label, len(_found),
             str(parsed_uuid).casefold(), _found,
             (time.perf_counter() - _started) * 1000.0,
         )
         if _status != winrt.gatt_communication_status.SUCCESS:
-            # REVERTED 2026-09-29 (was 5ec443c). This branch briefly fell back
-            # to the CACHED GATT table here, which measured well - 12-14 s
-            # failures recovered in 4-48 ms, 3 for 3 on hardware - and is being
-            # removed anyway, because it contradicted the reason this call is
-            # made with UNCACHED in the first place. The comment above records
-            # it: "a stale or incomplete cache can hide the ATVV
-            # characteristics... so the device is re-read on the wire instead
-            # of trusting the local cache." A stale-cache fallback can hand back
-            # an outdated characteristic table and mis-subscribe, silently,
-            # which is a worse failure than the slow one it removes.
-            #
-            # The evidence that made it unnecessary came later: the bridge
-            # connects 3.6 s after the device announces itself
-            # ("RC003 is awake" 13:52:26.408 -> capabilities 13:52:31.288), and
-            # the long first-press delay is the device's own wake time, not
-            # this call. So the speed was not buying the user anything.
-            #
-            # Cost of reverting, stated rather than assumed: on a cold radio
-            # this step returns UNREACHABLE and the whole attempt is thrown
-            # away after ~8-14 s, as it was before. The connect-attempt budget
-            # (328c5f7) and the CCCD retry (e6ef4ba) remain, so a doomed
-            # attempt still costs at most 20 s.
-            raise ConnectionError(
-                f"ATVV characteristic not found: {characteristic_uuid} ("
-                f"{_status_label} ({int(_status)}))"
-            )
+            return None, _status, _status_label, _found
         for characteristic in result.characteristics:
             if str(characteristic.uuid).casefold() == str(parsed_uuid).casefold():
-                return characteristic
+                return characteristic, _status, _status_label, _found
+        return None, _status, _status_label, _found
+
+    async def _require_characteristic(
+        self, service, characteristic_uuid: str, winrt: WinRTModules
+    ):
+        parsed_uuid = uuid.UUID(characteristic_uuid)
+        modes = winrt.bluetooth_cache_mode
+        statuses = winrt.gatt_communication_status
+
+        # ── the wire is known cold for this attempt ────────────────────────
+        #
+        # Read the cache first and do not spend another 7.7 s on a query that
+        # has just failed once. This is the difference between a connection and
+        # no connection: three lookups at 7.7 s each is ~23 s against a 20 s
+        # attempt budget, so a fallback that only runs *after* each timeout
+        # rescues every call and still loses the attempt. The cache is fresh
+        # here - connect() enumerated the whole table on this attempt - so
+        # preferring it is not a compromise, it is the cheaper correct answer.
+        if self._wire_is_cold:
+            cached, _cached_status, cached_label, cached_found = (
+                await RC003BleSession._query_characteristic(
+                    service, parsed_uuid, modes.CACHED, winrt, "CACHED"
+                )
+            )
+            if cached is not None:
+                logging.getLogger(__name__).info(
+                    "characteristic step served from the CACHED table (the wire "
+                    "is cold for this attempt): wanted=%s cached=%s",
+                    str(parsed_uuid).casefold(), cached_label,
+                )
+                return cached
+            # The cache does not have it either; fall through to the wire so the
+            # error names what the device actually returns.
+            logging.getLogger(__name__).warning(
+                "characteristic step: the wire is cold and the CACHED table has "
+                "no %s (cached=%s, cached_found=%s); asking the wire anyway",
+                str(parsed_uuid).casefold(), cached_label, cached_found,
+            )
+
+        # The wire query is the call that times out while the radio is still
+        # coming up (see _service_from_enumeration), so a failure here is not
+        # yet a verdict on the device.
+        match, _status, _status_label, _found = (
+            await RC003BleSession._query_characteristic(
+                service, parsed_uuid, modes.UNCACHED, winrt, "UNCACHED"
+            )
+        )
+        if match is not None:
+            return match
+        if _status == statuses.UNREACHABLE:
+            self._wire_is_cold = True
+
+        # ── the wire query failed; consult the cached table ────────────────
+        #
+        # RESTORED 2026-10-29, having been reverted on 2026-09-29 (5ec443c ->
+        # 383f75b). The revert's reason was that a stale-cache fallback "can
+        # hand back an outdated characteristic table and mis-subscribe,
+        # silently, which is a worse failure than the slow one it removes".
+        # Three things answer that, and only the third is new:
+        #
+        # 1. The cache is not days old here. ``connect()`` calls
+        #    ``get_gatt_services_async()`` (a full, uncached enumeration)
+        #    immediately before this, and on every failing attempt in the
+        #    2026-10-29 logs it returned SUCCESS with 9 services in ~110 ms.
+        #    The local GATT database was refreshed seconds ago, on this
+        #    attempt, by a call that worked.
+        # 2. A mis-subscribe cannot be silent. ``atvv_session.handle_control``
+        #    raises UnsupportedSampleRateError unless the device reports
+        #    16 kHz, and ``GET_CAPABILITIES_V10`` is written at the end of
+        #    connect(), so a table that hands back the wrong characteristic
+        #    fails the connect loudly rather than subscribing to nothing.
+        # 3. The cost of not having it is measured. Six rotated bridge logs,
+        #    2026-09-27 -> 10-29: **4,714** `ATVV characteristic not found ...
+        #    (UNREACHABLE (1))` failures against **45** successful connects,
+        #    three days with zero connects, and ~7.7 s burned per failed
+        #    call - three characteristics plus two CCCD retries, so ~38 s of
+        #    timeouts against a 20 s attempt budget. The revert's own note
+        #    recorded the fallback recovering 12-14 s failures in 4-48 ms,
+        #    3 for 3 on hardware.
+        #
+        # Narrower than 5ec443c was: it falls back only where a cache read can
+        # actually help - UNREACHABLE (transport not up) or SUCCESS with the
+        # UUID missing (incomplete cache). ACCESS_DENIED and PROTOCOL_ERROR
+        # are verdicts about permission and protocol; a cached table cannot
+        # cure either, and answering them from the cache would turn a clear
+        # failure into a confusing one later.
+        _cache_can_help = _status in (statuses.UNREACHABLE, statuses.SUCCESS)
+        if _cache_can_help:
+            cached, _cached_status, _cached_label, _cached_found = (
+                await RC003BleSession._query_characteristic(
+                    service, parsed_uuid, modes.CACHED, winrt, "CACHED"
+                )
+            )  # the cached *status* is not used: only the match or its absence
+            if cached is not None:
+                logging.getLogger(__name__).warning(
+                    "characteristic step recovered from the CACHED GATT table: "
+                    "wanted=%s uncached=%s cached=%s",
+                    str(parsed_uuid).casefold(), _status_label, _cached_label,
+                )
+                return cached
+        else:
+            _cached_label, _cached_found = "not attempted", []
+
         raise ConnectionError(
-            f"ATVV characteristic not found: {characteristic_uuid} (status SUCCESS but returned "
-            f"{_found})"
+            f"ATVV characteristic not found: {characteristic_uuid} "
+            f"(uncached {_status_label}, cached {_cached_label}; "
+            f"uncached returned {_found}, cached returned {_cached_found})"
         )
 
     async def _write_tx(self, data: bytes) -> None:
