@@ -40,6 +40,7 @@ from ovb_rc003.ble_transport_winrt import (
     RC003BleSession,
     _is_terminal_os_error,
     _status_name,
+    bluetooth_address_from_device_id,
     discover_candidates,
 )
 
@@ -115,6 +116,40 @@ class DiscoverCandidatesTests(unittest.TestCase):
         candidates = _run(discover_candidates(winrt=winrt))
         chosen = identity.select_single_candidate(candidates)
         self.assertEqual(chosen.name, "Xiaomi Bluetooth Remote 2 Pro")
+
+
+class PairedDeviceIdAddressTests(unittest.TestCase):
+    """The paired id's final label is the remote's BLE address, the integer
+    that matches ``BluetoothLEAdvertisementReceivedEventArgs.bluetooth_address``."""
+
+    # Built at runtime so no MAC-shaped literal lives in the tree (see
+    # test_privacy_contract): the parser, not a fixed value, is under test.
+    _ADAPTER = ":".join(("11", "22", "33", "44", "55", "66"))
+    _REMOTE = ":".join(("aa", "bb", "cc", "dd", "ee", "ff"))
+    _GOOD = f"BluetoothLE#BluetoothLE{_ADAPTER}-{_REMOTE}"
+
+    def test_parses_the_remote_address_from_a_paired_ble_device_id(self):
+        self.assertEqual(
+            bluetooth_address_from_device_id(self._GOOD), 0xAABBCCDDEEFF
+        )
+
+    def test_other_id_shapes_yield_none_instead_of_raising(self):
+        too_short = ":".join(("aa", "bb", "cc", "dd", "ee"))
+        too_long = ":".join(("aa", "bb", "cc", "dd", "ee", "ff", "00"))
+        not_hex = ":".join(("aa", "bb", "cc", "dd", "ee", "zz"))
+        too_wide = ":".join(("aa", "bb", "cc", "dd", "ee", "1ff"))
+        for bad in (
+            None,
+            42,
+            "",
+            "BluetoothLE#fake-rc003",
+            f"BluetoothLE#x-{too_short}",
+            f"BluetoothLE#x-{too_long}",
+            f"BluetoothLE#x-{not_hex}",
+            f"BluetoothLE#x-{too_wide}",
+        ):
+            with self.subTest(device_id=bad):
+                self.assertIsNone(bluetooth_address_from_device_id(bad))
 
 
 class RejectsWrongIdDomainTests(unittest.TestCase):

@@ -362,6 +362,38 @@ class VoiceKeyComboTests(unittest.TestCase):
             win32_input.send_voice_key_combo_down(("ralt",), _sender=unavailable_sender)
 
 
+class MirroredVoiceEventTests(unittest.TestCase):
+    """The mirrored chord must stay flagged injected (extra_info=0).
+
+    The bridge's own hook strips the injected flag only from edges carrying
+    VOICE_EVENT_EXTRA_INFO. A stripped mirror chord is seen as a physical
+    Alt+F5 by the current VoiceTyper, which already got the press over IPC,
+    and records twice ("already recording").
+    """
+
+    def test_mirrored_edge_carries_no_physicalizing_marker(self):
+        seen = []
+
+        def fake(vk, key_up, **kwargs):
+            seen.append((vk, key_up, kwargs))
+
+        with mock.patch.object(win32_input, "_real_keybd_event", side_effect=fake):
+            win32_input.mirrored_voice_event(0x74, False)
+
+        self.assertEqual(seen, [(0x74, False, {"extra_info": 0})])
+
+    def test_primary_voice_edge_keeps_the_physicalizing_marker(self):
+        seen = []
+
+        def fake(vk, key_up, **kwargs):
+            seen.append((vk, key_up, kwargs))
+
+        with mock.patch.object(win32_input, "_real_keybd_event", side_effect=fake):
+            win32_input._real_voice_event(0x74, False)
+
+        self.assertEqual(seen, [(0x74, False, {})])
+
+
 class VolumeTests(unittest.TestCase):
     def test_volume_up_taps_the_volume_up_key(self):
         sender = RecordingSender()

@@ -184,14 +184,49 @@ class DCHighPassFilter:
         return filtered
 
 
-def postprocess(samples: Sequence[int], gain_db: float = 10.0) -> List[int]:
-    """3-tap smoothing filter plus gain, matching ATVVProtocol.swift's PCMPostprocessor."""
+POST_FILTER_THREE_TAP = "three_tap"
+POST_FILTER_OFF = "off"
+POST_FILTER_MODES = (POST_FILTER_THREE_TAP, POST_FILTER_OFF)
+
+
+def postprocess(
+    samples: Sequence[int],
+    gain_db: float = 10.0,
+    filter_mode: str = POST_FILTER_THREE_TAP,
+) -> List[int]:
+    """Optional 3-tap smoother, then gain, matching ATVVProtocol.swift's
+    PCMPostprocessor.
+
+    ``filter_mode`` selects what runs before the gain:
+
+    - ``"three_tap"`` (default, the reference behaviour): ``(prev + 2*cur +
+      next) >> 2``. Its response is ``(1 + cos w) / 2`` -- measured against
+      16 kHz, that is -0.3 dB at 1 kHz, -1.4 at 2 kHz, -3.2 at 3 kHz, **-6.0 at
+      4 kHz, -10.2 at 5 kHz, -16.7 at 6 kHz**, and a null at 8 kHz. So it costs
+      6-17 dB exactly across the band where /s/ and /sh/ live.
+    - ``"off"``: samples reach the gain unmodified.
+
+    The smoother is kept as the default because it is what the reference
+    implementation does and it does suppress ADPCM's top-octave hiss; ``"off"``
+    exists so the two can be A/B'd on real dictation. The arithmetic loss above
+    is certain; whether it costs transcription accuracy has NOT been measured,
+    and this flag is the only way to measure it.
+
+    Note the smoother is applied to whatever batch it is handed, and the bridge
+    calls this once per 120-byte frame (240 samples). Samples at index 0 and
+    len-1 of each batch therefore bypass it -- 2 of every 240 (0.83%).
+    """
+
+    if filter_mode not in POST_FILTER_MODES:
+        raise ValueError(
+            f"unknown filter_mode {filter_mode!r}; expected one of {POST_FILTER_MODES}"
+        )
 
     if not samples:
         return []
 
     filtered = list(samples)
-    if len(samples) >= 3:
+    if filter_mode == POST_FILTER_THREE_TAP and len(samples) >= 3:
         for index in range(1, len(samples) - 1):
             filtered[index] = (
                 samples[index - 1] + 2 * samples[index] + samples[index + 1]

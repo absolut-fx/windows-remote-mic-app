@@ -295,6 +295,42 @@ def _service_from_enumeration(
     return None
 
 
+def bluetooth_address_from_device_id(device_id: Any) -> Optional[int]:
+    """The remote 48-bit BLE address encoded in a paired device id, or ``None``.
+
+    The paired-BLE-device selector used by :func:`discover_candidates` returns
+    ids shaped like ``BluetoothLE#BluetoothLE<adapter>-<remote>``, where both
+    addresses are colon-separated hex octets and the remote is the final label.
+    The result is the integer form carried by
+    ``BluetoothLEAdvertisementReceivedEventArgs.bluetooth_address`` (the six
+    octets of the remote label packed big-endian; no literal example is kept
+    here on purpose - see ``test_privacy_contract``).
+
+    Pure and tolerant: any other shape - a GATT-service id, a test handle, a
+    non-string - yields ``None`` so the caller can fall back to name matching
+    instead of raising. Nothing is stored by this function.
+    """
+
+    if not isinstance(device_id, str):
+        return None
+    tail = device_id.rsplit("-", 1)[-1].strip()
+    octets = tail.split(":")
+    if len(octets) != 6:
+        return None
+    value = 0
+    for text in octets:
+        if not 1 <= len(text) <= 2:
+            return None
+        try:
+            octet = int(text, 16)
+        except ValueError:
+            return None
+        if not 0 <= octet <= 0xFF:
+            return None
+        value = (value << 8) | octet
+    return value
+
+
 async def discover_candidates(
     winrt: Optional[WinRTModules] = None,
 ) -> List[identity.RC003Candidate]:
@@ -339,12 +375,13 @@ class RC003BleSession:
         gain_db: float = 10.0,
         winrt: Optional[WinRTModules] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
+        post_filter: str = proto.POST_FILTER_THREE_TAP,
     ) -> None:
         self._on_pcm_frame = on_pcm_frame
         self._on_control_event = on_control_event
         self._on_error = on_error
         self._on_disconnected = on_disconnected
-        self._session = atvv_session.ATVVSession(gain_db=gain_db)
+        self._session = atvv_session.ATVVSession(gain_db=gain_db, post_filter=post_filter)
         self._winrt = winrt
         self._device = None
         self._service = None
@@ -382,6 +419,12 @@ class RC003BleSession:
         #: connect(). Declared here so the attribute exists for callers that
         #: reach _require_characteristic without a connect (tests do).
         self._wire_is_cold = False
+        #: perf_counter() of the last call that proved the LINK works (not the
+        #: cache, not the enumeration). _check_attempt_budget measures from here
+        #: rather than from the attempt's start, so a cold-but-present device
+        #: that is slowly making progress is not abandoned mid-recovery.
+        #: Declared here for the same reason as _wire_is_cold above.
+        self._last_wire_progress = time.perf_counter()
         # Every MIC_OPEN write task send_mic_open_threadsafe() schedules,
         # tracked so close() can cancel/await any still in-flight one before
         # touching GATT resources (XRBM-018 RETRY 1 P1 #3) - see
@@ -466,6 +509,7 @@ class RC003BleSession:
             # next attempt. Set when a wire query answers UNREACHABLE - see the
             # service step below and _require_characteristic.
             self._wire_is_cold = False
+            self._last_wire_progress = _attempt_started
             # Diagnostic gate, same shape as OVB_DISABLE_FRIDA_TAP. A cold radio
             # cannot be summoned on demand - it needs the device to have slept -
             # so the only way to exercise the cache-first path against real
@@ -520,6 +564,8 @@ class RC003BleSession:
                 _service_candidates
             ):
                 self._service = _service_candidates[0]
+                # The service query answered over the wire: the link is up.
+                self._note_wire_progress()
             else:
                 self._service = _service_from_enumeration(
                     populate_result, service_uuid, _log
@@ -594,7 +640,7 @@ class RC003BleSession:
     _SUBSCRIBE_ATTEMPTS = 3
     _SUBSCRIBE_RETRY_DELAY = 0.4
 
-    #: Wall-clock ceiling for ONE connect attempt.
+    #: How long ONE connect attempt may go WITHOUT PROVING THE LINK WORKS.
     #:
     #: MEASURED 2026-09-29. Every UNCACHED GATT call against a device that is
     #: not answering costs ~7.7 s before reporting UNREACHABLE, and one attempt
@@ -606,25 +652,64 @@ class RC003BleSession:
     #: all (`matches=+0` ten times, `matches=+1` zero times).
     #:
     #: A healthy connect is ~4-5 s end to end (08:08:14.417 -> 08:08:18.566),
-    #: so a 20 s ceiling is ~4x headroom on a working device while capping a
-    #: doomed one at roughly a third of what it was. When the budget trips the
-    #: supervisor backs off and retries, which is the useful behaviour when the
-    #: device is not there; grinding out the remaining calls is not.
+    #: so 20 s is ~4x headroom on a working device while capping a doomed one at
+    #: roughly a third of what it was. When the budget trips the supervisor
+    #: backs off and retries, which is the useful behaviour when the device is
+    #: not there; grinding out the remaining calls is not.
+    #:
+    #: CHANGED 2026-10-29: the ceiling is measured from the last call that
+    #: proved the LINK works, not from the start of the attempt. The old
+    #: wall-clock reading killed an attempt that was demonstrably recovering:
+    #:
+    #:   16:22:02  service step UNREACHABLE (7693.7 ms) -> recovered from the
+    #:             enumeration; the wire is cold for this attempt
+    #:   16:22:02  characteristics served from the CACHED table, 23.6/6.4/4.0 ms
+    #:   16:22:10  subscribe retry: CCCD write failed (1), retrying 1/3
+    #:   16:22:18  subscribe retry: CCCD write failed (1), retrying 2/3
+    #:   16:22:22  subscribe retry: CCCD write succeeded on attempt 3/3
+    #:   16:22:22  budget exhausted after 27.7s at stage=cccd -> abandoned
+    #:
+    #: The subscribe SUCCEEDED 23 ms before the attempt was thrown away, so the
+    #: remaining work (the control CCCD, GET_CAPABILITIES_V10) never ran and the
+    #: next attempt started from scratch - 6 s of backoff later it connected in
+    #: 1.5 s because the retries had warmed the link. That is ~35 s of waiting
+    #: for a device that was present the whole time.
+    #:
+    #: The structure of the flake is a series of INDEPENDENT 7.7 s timeouts, so
+    #: "20 s since the start" and "20 s with nothing working" are very different
+    #: rules: the first punishes an attempt for having more steps than the
+    #: budget, the second punishes only an attempt that is actually getting
+    #: nowhere. A doomed attempt still trips it - no wire call ever succeeds, so
+    #: the clock never resets - and is capped at ~23 s (the three CCCD retries).
     _CONNECT_ATTEMPT_BUDGET = 20.0
 
+    def _note_wire_progress(self) -> None:
+        """Record that a call just proved the LINK works.
+
+        Only a SUCCESS from the wire counts. The CACHED fallbacks and the
+        service enumeration deliberately do not: they answer while the link is
+        dead (that is the whole point of them), so treating them as progress
+        would let a doomed attempt reset its own budget forever.
+        """
+        self._last_wire_progress = time.perf_counter()
+
     def _check_attempt_budget(self, started: float, stage: str) -> float:
-        """Abort a connect attempt that has run past the wall-clock budget."""
-        elapsed = time.perf_counter() - started
-        if elapsed > self._CONNECT_ATTEMPT_BUDGET:
+        """Abort an attempt that has made no link progress within the budget."""
+        now = time.perf_counter()
+        elapsed = now - started
+        stalled = now - self._last_wire_progress
+        if stalled > self._CONNECT_ATTEMPT_BUDGET:
             logging.getLogger(__name__).info(
                 "connect attempt budget exhausted after %.1fs at stage=%s "
-                "(budget=%.1fs) - abandoning rather than making the remaining "
-                "UNCACHED calls against a device that is not answering",
-                elapsed, stage, self._CONNECT_ATTEMPT_BUDGET,
+                "(budget=%.1fs, %.1fs since the last wire success) - abandoning "
+                "rather than making the remaining UNCACHED calls against a "
+                "device that is not answering",
+                elapsed, stage, self._CONNECT_ATTEMPT_BUDGET, stalled,
             )
             raise ConnectionError(
                 f"connect attempt exceeded its {self._CONNECT_ATTEMPT_BUDGET:.0f}s "
-                f"budget at stage={stage} (elapsed {elapsed:.1f}s)"
+                f"budget at stage={stage} (elapsed {elapsed:.1f}s, "
+                f"{stalled:.1f}s since the last wire success)"
             )
         return elapsed
 
@@ -662,6 +747,12 @@ class RC003BleSession:
                 winrt.cccd_value.NOTIFY
             )
             if status == winrt.gatt_communication_status.SUCCESS:
+                # A CCCD write is a write: it only succeeds when the link is
+                # actually up, so it is the strongest progress signal there is.
+                # Measured 2026-10-29: this succeeding 23 ms before the budget
+                # threw the attempt away is what made the cold connect take 35 s
+                # instead of ~28 s.
+                self._note_wire_progress()
                 if attempt > 1:
                     logging.getLogger(__name__).info(
                         "subscribe retry: CCCD write succeeded on attempt %d/%d",
@@ -777,6 +868,10 @@ class RC003BleSession:
             )
         )
         if match is not None:
+            # A characteristic that came back over the wire is proof the link is
+            # up, so it resets the no-progress budget. The CACHED answer above
+            # deliberately does not: it returns while the link is dead.
+            self._note_wire_progress()
             return match
         if _status == statuses.UNREACHABLE:
             self._wire_is_cold = True

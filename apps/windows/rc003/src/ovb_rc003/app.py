@@ -125,6 +125,15 @@ class RC003App:
         # way the decision itself is still VoiceController's - this only
         # carries it, and reports what became of it.
         self._voice_trigger = voice_trigger.build_trigger(self._config["voice_trigger"])
+        # Opt-in: after the pipe frame is accepted, also inject the configured
+        # chord (e.g. Alt+F5) as a real key press, so a host that listens on
+        # the chord - an older VoiceTyper build, or any other app bound to the
+        # same key as the remote mic - receives it exactly like a physical
+        # press. The frame remains the primary delivery; this never runs when
+        # the host is absent, and never runs with the "keyboard" transport
+        # (that one already emits the chord). See voice_mirror_chord in
+        # config.py and _mirror_voice_chord_after_frame below.
+        self._voice_mirror_chord = bool(self._config.get("voice_mirror_chord", False))
         # Which transport that turned out to be, said at every start. Every
         # other single-path condition in this file is logged - the legacy-key
         # guard, the F5 transform, the HID tap - but the chosen transport was
@@ -146,6 +155,10 @@ class RC003App:
             ),
             self._config["voice_trigger"],
         )
+        if self._voice_mirror_chord:
+            self._logger.info(
+                "startup: voice chord mirror enabled (configured chord injected after each accepted ipc frame)"
+            )
         # The last outcome the transport reported, so a host that stays absent
         # is logged once per transition instead of once per session - 205
         # sessions in one log would make the line useless.
@@ -200,6 +213,10 @@ class RC003App:
         self._direct_hid_tap_active = False
         self._playback: Optional[audio_playback.EndpointPlaybackSink] = None
         self._voice_pcm_stats = PcmStats()
+        # In-memory only: paired remote BLE address learned from the last
+        # discovery, used to recognize the remote's name-less directed wake
+        # advertisements. Never written to config.
+        self._remote_ble_address: Optional[int] = None
 
         self._supervisor = connection_supervisor.ConnectionSupervisor(
             connect=self._connect_once,
@@ -241,6 +258,7 @@ class RC003App:
         watcher = advertisement_watcher.Rc003AdvertisementWatcher(
             on_advertisement=lambda _name: wake.notify(),
             logger=self._logger,
+            remote_address=lambda: self._remote_ble_address,
         )
         return advertisement_watcher.ScanningWake(
             watcher, wake, logger=self._logger
@@ -261,6 +279,16 @@ class RC003App:
         # AmbiguousCandidateError instead of guessing.
         candidate = identity.select_single_candidate(candidates)
         self._logger.info("startup: exactly one RC003 candidate resolved")
+        # The wake burst is directed and carries no local name; the paired
+        # device id gives us the remote's address in memory so the watcher can
+        # recognize it. A parse failure just leaves the name rule in charge.
+        self._remote_ble_address = ble_transport_winrt.bluetooth_address_from_device_id(
+            getattr(getattr(candidate, "handle", None), "id", None)
+        )
+        self._logger.info(
+            "startup: paired BLE address %s for wake detection",
+            "known" if self._remote_ble_address is not None else "unavailable",
+        )
 
         self._ble_session = ble_transport_winrt.RC003BleSession(
             on_pcm_frame=self._on_pcm_frame,
@@ -268,11 +296,54 @@ class RC003App:
             on_error=self._on_session_error,
             on_disconnected=self._on_disconnected,
             gain_db=float(self._config["gain_db"]),
+            post_filter=str(self._config["post_filter"]),
         )
         await self._ble_session.connect(candidate)
 
         self._start_hid_listener()
         self._start_hid_report_tap()
+        self._preopen_playback_sink()
+
+    def _preopen_playback_sink(self) -> None:
+        """Open the playback sink at connect, not on the first press.
+
+        Measured 2026-10-04, from the bridge's own log over 22 runs
+        (``_live/_bridge_first_press_cost.py``): the first press after a start
+        pays the whole PortAudio warm-up *in front of the host shortcut* -
+        min 92 ms, max 8031 ms, mean 1723 ms - because
+        ``_handle_mic_button_pressed`` opens playback before it sends the
+        hotkey (fail-closed ordering, see that method's docstring). The user's
+        press therefore buys a delay in which nothing is being typed.
+
+        Attribution (``_live/_playback_open_cost_cold.py``, three fresh
+        processes, 1591/1643/1664 ms total): ~1.35 s of it is
+        ``audio_output.enumerate_output_endpoints()`` - the first call into
+        ``sounddevice``, which is where ``import sounddevice``, PortAudio's
+        ``Pa_Initialize`` and full device enumeration actually happen, since
+        ``audio_playback`` defers that import into ``open()``. A second open
+        in the same process costs 7 ms, so this is a one-time-per-process
+        cost, and paying it here moves it off the press path entirely.
+
+        Failure is not fatal and is not latched: ``_open_playback_for_new_session``
+        catches its own errors, leaves ``self._playback`` as ``None`` and
+        returns ``False``, so the press-time call retries and still fails
+        closed. This adds no new state either - the sink is already held open
+        for the whole session after the first press, and ``_cleanup_once()``
+        closes it on every disconnect, so a reconnect re-pre-opens here.
+
+        The guard below is belt-and-braces on top of that: a convenience that
+        runs at connect must never be able to turn a successful connect into a
+        failed one, the same rule ``connection_supervisor._notify_link_state``
+        follows for its own hook.
+        """
+
+        try:
+            self._open_playback_for_new_session()
+        except Exception:  # noqa: BLE001 - see docstring
+            self._logger.exception(
+                "preopen: opening the playback sink at connect failed; "
+                "the first press will retry and still fail closed"
+            )
 
 
     def _start_hid_listener(self) -> None:
@@ -1275,6 +1346,7 @@ class RC003App:
                     result.backend,
                     result.detail,
                 )
+            self._mirror_voice_chord_after_frame(action, tokens)
         elif result.outcome is voice_trigger.TriggerOutcome.UNAVAILABLE:
             # Preserved verbatim: this string predates the seam.
             self._logger.info("voice hotkey action skipped: no usable voice input backend")
@@ -1308,6 +1380,53 @@ class RC003App:
                 )
         self._voice_trigger_last_outcome = result.outcome
         return result.delivered
+
+    def _mirror_voice_chord_after_frame(
+        self,
+        action: voice_controller.VoiceHostAction,
+        tokens: tuple[str, ...],
+    ) -> None:
+        """Also emit the configured chord as a real key press.
+
+        Only when both hold:
+
+        * ``voice_mirror_chord`` is enabled in config (opt-in);
+        * the transport is frame-based (``delivers_tokens`` is false) -
+          a chord transport has already emitted the chord itself.
+
+        Called only after the frame was accepted by the host, so an absent
+        host never turns into a fallback chord. The injected chord is how a
+        host that listens on the configured hotkey (e.g. an older VoiceTyper
+        build, which has no pipe listener) sees the same key the remote mic
+        is bound to; the current VoiceTyper ignores injected input and is
+        driven by the frame. Failure here is logged and does not change the
+        frame delivery result.
+        """
+
+        if not self._voice_mirror_chord:
+            return
+        if getattr(self._voice_trigger, "delivers_tokens", True):
+            return
+        try:
+            sender = win32_input.mirrored_voice_event
+            if action == voice_controller.VoiceHostAction.TAP:
+                win32_input.send_voice_key_combo_tap(tokens, _sender=sender)
+            elif action == voice_controller.VoiceHostAction.KEY_DOWN:
+                win32_input.send_voice_key_combo_down(tokens, _sender=sender)
+            else:
+                win32_input.send_voice_key_combo_up(tokens, _sender=sender)
+        except (win32_input.Win32InputUnavailableError, OSError):
+            self._logger.exception(
+                "voice chord mirror failed for %s (%s)",
+                action.value,
+                "+".join(tokens),
+            )
+            return
+        self._logger.info(
+            "voice chord mirrored after frame: %s %s",
+            action.value,
+            "+".join(tokens),
+        )
 
     def _open_playback_for_new_session(self) -> bool:
         if self._playback is not None:

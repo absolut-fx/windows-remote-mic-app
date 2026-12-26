@@ -180,6 +180,33 @@ class ATVVSessionAudioTests(unittest.TestCase):
         self.assertEqual(session.mic_close_command(), bytes((0x0D, 9)))
 
 
+class ATVVSessionPostFilterTests(unittest.TestCase):
+    """The post_filter flag must reach postprocess(), not just the constructor."""
+
+    _PAYLOAD = bytes((0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0))
+
+    @staticmethod
+    def _audio_from(post_filter=None):
+        kwargs = {} if post_filter is None else {"post_filter": post_filter}
+        session = atvv_session.ATVVSession(**kwargs)
+        session.handle_control(_caps_payload(frame_size=8))
+        session.handle_control(bytes((proto.OPCODE_AUDIO_START, 0, 0, 1)))
+        return session.handle_audio(ATVVSessionPostFilterTests._PAYLOAD)
+
+    def test_off_changes_the_samples_the_session_emits(self):
+        # If the flag were accepted and then dropped, these two would be equal.
+        self.assertNotEqual(self._audio_from("off"), self._audio_from("three_tap"))
+
+    def test_default_session_matches_explicit_three_tap(self):
+        self.assertEqual(self._audio_from(), self._audio_from("three_tap"))
+
+    def test_unknown_post_filter_is_rejected_at_construction(self):
+        # load_config repairs bad values; a caller that bypasses it must fail
+        # loudly instead of silently getting the default.
+        with self.assertRaises(ValueError):
+            atvv_session.ATVVSession(post_filter="butterworth")
+
+
 class DCHighPassFilterTests(unittest.TestCase):
     def test_constant_predictor_bias_is_removed(self):
         filter_ = proto.DCHighPassFilter()

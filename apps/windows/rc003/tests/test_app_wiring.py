@@ -772,6 +772,96 @@ class PlaybackWriteFailureTests(_AppWiringTestCase):
         self.assertEqual(reconnect_calls, [])
 
 
+class PlaybackPreopenAtConnectTests(_AppWiringTestCase):
+    """Measured 2026-10-04 (``_live/_bridge_first_press_cost.py``, 22 bridge
+    runs): the first press after a start pays the whole PortAudio warm-up
+    before the host shortcut is sent - min 92 ms, max 8031 ms, mean 1723 ms -
+    because ``_handle_mic_button_pressed`` opens playback first, by design.
+    ``_connect_once()`` therefore opens the sink at connect instead, so the
+    press path never pays it.
+
+    ``setUp()`` installs a fake sink, so these tests replace
+    ``_open_playback_for_new_session`` itself with a recorder rather than
+    relying on the real one's early return - otherwise the assertion would
+    hold for a reason unrelated to what is being proved.
+    """
+
+    def _drive_connect_once(self, open_impl=None):
+        """Run one real ``_connect_once()`` with only discovery/BLE faked.
+
+        ``open_impl`` replaces ``_open_playback_for_new_session``; by default
+        it records each call. Returns ``(opened, reached)``: ``opened`` is the
+        list of pre-open calls, and ``reached`` records the connect steps that
+        ran, so a caller can tell "opened at connect" from "not opened at all"
+        and from "connect aborted part-way".
+        """
+        opened = []
+        reached = []
+        originals = (
+            app_module.ble_transport_winrt.discover_candidates,
+            app_module.identity.select_single_candidate,
+            app_module.ble_transport_winrt.RC003BleSession,
+            self.app._start_hid_listener,
+            self.app._start_hid_report_tap,
+            self.app._open_playback_for_new_session,
+        )
+
+        class _FakeSession:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def connect(self, _candidate):
+                reached.append("ble.connect")
+
+        async def _fake_discover():
+            return ["candidate"]
+
+        if open_impl is None:
+            def open_impl():
+                opened.append(1)
+                return True
+
+        app_module.ble_transport_winrt.discover_candidates = _fake_discover
+        app_module.identity.select_single_candidate = lambda candidates: candidates[0]
+        app_module.ble_transport_winrt.RC003BleSession = _FakeSession
+        self.app._start_hid_listener = lambda: reached.append("hid_listener")
+        self.app._start_hid_report_tap = lambda: reached.append("hid_tap")
+        self.app._open_playback_for_new_session = open_impl
+
+        try:
+            self._loop.run_until_complete(self.app._connect_once())
+        finally:
+            (
+                app_module.ble_transport_winrt.discover_candidates,
+                app_module.identity.select_single_candidate,
+                app_module.ble_transport_winrt.RC003BleSession,
+                self.app._start_hid_listener,
+                self.app._start_hid_report_tap,
+                self.app._open_playback_for_new_session,
+            ) = originals
+
+        return opened, reached
+
+    def test_connect_opens_the_sink_before_any_press(self):
+        # No press happens anywhere in this test: the open must be driven by
+        # the connect alone, which is the whole point of the change.
+        opened, reached = self._drive_connect_once()
+
+        self.assertEqual(reached, ["ble.connect", "hid_listener", "hid_tap"])
+        self.assertEqual(len(opened), 1)
+
+    def test_a_failing_preopen_never_breaks_the_connect(self):
+        # A sink that cannot open must not turn a successful connect into a
+        # failed one: the press-time call still retries and fails closed.
+        def _explode():
+            raise RuntimeError("no output endpoint")
+
+        opened, reached = self._drive_connect_once(open_impl=_explode)  # must not raise
+
+        self.assertEqual(reached, ["ble.connect", "hid_listener", "hid_tap"])
+        self.assertEqual(opened, [])
+
+
 class CrossThreadReconnectTests(_AppWiringTestCase):
     """ble_transport_winrt.py invokes _on_pcm_frame on its own dedicated
     worker thread, never the event-loop thread - a playback failure there
@@ -1581,7 +1671,7 @@ class VoiceTriggerDispatchTests(_AppWiringTestCase):
             win32_input.send_voice_key_combo_down,
             win32_input.send_voice_key_combo_up,
         )
-        recorder = lambda tokens: calls.append(tokens)  # noqa: E731
+        recorder = lambda tokens, **_kwargs: calls.append(tokens)  # noqa: E731
         win32_input.send_voice_key_combo_tap = recorder
         win32_input.send_voice_key_combo_down = recorder
         win32_input.send_voice_key_combo_up = recorder
@@ -1897,6 +1987,180 @@ class VoiceTriggerDispatchTests(_AppWiringTestCase):
             self.assertFalse(
                 self.app._apply_voice_action(voice_controller.VoiceHostAction.TAP)
             )
+
+    # -- optional chord mirror (ipc + injected chord) ------------------------
+
+    @staticmethod
+    def _accepting_ipc_trigger():
+        class _Pipe:
+            def connect(self):
+                pass
+
+            def handshake(self, bridge_name=voice_trigger.BRIDGE_NAME):
+                return {
+                    "accepted": True,
+                    "proto": voice_trigger.PROTO_VERSION,
+                }
+
+            def send(self, kind, payload=b""):
+                pass
+
+            def close(self):
+                pass
+
+        return voice_trigger.IpcTrigger(
+            client_factory=lambda name, timeout: _Pipe()
+        )
+
+    def test_ipc_mirror_injects_chord_after_delivered_frame(self):
+        self.app._voice_mirror_chord = True
+        self.app._voice_hotkey = app_module.hotkey.HotkeySpec.parse("ralt+f5")
+        self.app._voice_trigger = self._accepting_ipc_trigger()
+        calls, undo = self._capture_chord_calls()
+        try:
+            with mock.patch.object(
+                voice_trigger, "_wait_named_pipe", return_value=True
+            ):
+                with self.assertLogs(
+                    logging_setup.LOGGER_NAME, level="INFO"
+                ) as captured:
+                    self.assertTrue(
+                        self.app._apply_voice_action(
+                            voice_controller.VoiceHostAction.KEY_DOWN
+                        )
+                    )
+                    self.assertTrue(
+                        self.app._apply_voice_action(
+                            voice_controller.VoiceHostAction.KEY_UP
+                        )
+                    )
+        finally:
+            undo()
+
+        self.assertEqual(calls, [("ralt", "f5"), ("ralt", "f5")])
+        self.assertTrue(
+            any(
+                "voice host shortcut sent: key_down via ipc - frame, not a chord"
+                in line
+                for line in captured.output
+            ),
+            captured.output,
+        )
+        self.assertTrue(
+            any(
+                "voice chord mirrored after frame: key_down ralt+f5" in line
+                for line in captured.output
+            ),
+            captured.output,
+        )
+        self.assertTrue(
+            any(
+                "voice chord mirrored after frame: key_up ralt+f5" in line
+                for line in captured.output
+            ),
+            captured.output,
+        )
+
+    def test_ipc_mirror_uses_the_still_injected_sender(self):
+        # The mirror must not physicalize its chord: the current VoiceTyper
+        # ignores injected input, while an older build without that guard
+        # still matches it. Physicalizing made the current build record twice.
+        self.app._voice_mirror_chord = True
+        self.app._voice_hotkey = app_module.hotkey.HotkeySpec.parse("ralt+f5")
+        self.app._voice_trigger = self._accepting_ipc_trigger()
+        senders = []
+
+        def recorder(tokens, **_kwargs):
+            senders.append(_kwargs.get("_sender"))
+
+        originals = (
+            win32_input.send_voice_key_combo_tap,
+            win32_input.send_voice_key_combo_down,
+            win32_input.send_voice_key_combo_up,
+        )
+        win32_input.send_voice_key_combo_tap = recorder
+        win32_input.send_voice_key_combo_down = recorder
+        win32_input.send_voice_key_combo_up = recorder
+        try:
+            with mock.patch.object(
+                voice_trigger, "_wait_named_pipe", return_value=True
+            ):
+                with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO"):
+                    self.app._apply_voice_action(
+                        voice_controller.VoiceHostAction.KEY_DOWN
+                    )
+        finally:
+            (
+                win32_input.send_voice_key_combo_tap,
+                win32_input.send_voice_key_combo_down,
+                win32_input.send_voice_key_combo_up,
+            ) = originals
+
+        self.assertEqual(senders, [win32_input.mirrored_voice_event])
+
+    def test_ipc_mirror_is_off_unless_enabled(self):
+        self.app._voice_mirror_chord = False
+        self.app._voice_hotkey = app_module.hotkey.HotkeySpec.parse("ralt+f5")
+        self.app._voice_trigger = self._accepting_ipc_trigger()
+        calls, undo = self._capture_chord_calls()
+        try:
+            with mock.patch.object(
+                voice_trigger, "_wait_named_pipe", return_value=True
+            ):
+                with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO"):
+                    self.assertTrue(
+                        self.app._apply_voice_action(
+                            voice_controller.VoiceHostAction.KEY_DOWN
+                        )
+                    )
+        finally:
+            undo()
+
+        self.assertEqual(calls, [])
+
+    def test_ipc_mirror_never_injects_chord_when_host_is_absent(self):
+        self.app._voice_mirror_chord = True
+        self.app._voice_hotkey = app_module.hotkey.HotkeySpec.parse("ralt+f5")
+        self.app._voice_trigger = voice_trigger.IpcTrigger(
+            pipe_name=self._NO_SUCH_HOST
+        )
+        calls, undo = self._capture_chord_calls()
+        try:
+            with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO"):
+                self.assertFalse(
+                    self.app._apply_voice_action(
+                        voice_controller.VoiceHostAction.KEY_DOWN
+                    )
+                )
+        finally:
+            undo()
+
+        self.assertEqual(
+            calls,
+            [],
+            "an absent host must fail closed even when the chord mirror is on",
+        )
+
+    def test_keyboard_transport_is_not_double_mirrored(self):
+        self.app._voice_mirror_chord = True
+        self.app._voice_hotkey = app_module.hotkey.HotkeySpec.parse("ralt+f5")
+        self.app._voice_trigger = voice_trigger.KeyboardTrigger()
+        calls, undo = self._capture_chord_calls()
+        try:
+            with self.assertLogs(logging_setup.LOGGER_NAME, level="INFO"):
+                self.assertTrue(
+                    self.app._apply_voice_action(
+                        voice_controller.VoiceHostAction.KEY_DOWN
+                    )
+                )
+        finally:
+            undo()
+
+        self.assertEqual(
+            calls,
+            [("ralt", "f5")],
+            "the chord transport already emits the chord once; the mirror must not add another",
+        )
 
 
 async def _record_connect(connect_calls):

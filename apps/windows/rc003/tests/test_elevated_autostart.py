@@ -449,6 +449,73 @@ class UnregisterTests(unittest.TestCase):
         self.assertEqual(result.outcome, ea.ElevatedAutostartOutcome.FAILED)
 
 
+class RepairLogonActionTests(unittest.TestCase):
+    """A pre-existing task whose action lacks ``--autostart`` (registered by
+    an older build) must be repaired in place, without recreating it."""
+
+    def test_a_stale_action_is_updated_in_place(self):
+        runner = _RecordingRunner("STALE")
+        result = ea.repair_logon_action(Path(sys.executable), runner=runner)
+        self.assertEqual(result.outcome, ea.ElevatedAutostartOutcome.UPDATED)
+        self.assertEqual(runner.operations, ["query_logon_action", "repair_logon_action"])
+        update = runner.calls[-1][0]
+        self.assertIn("Set-ScheduledTask", update)
+        self.assertIn(ea.TASK_NAME, update)
+        self.assertIn(f"-Argument '{ea.LOGON_ARGUMENT}'", update)
+        self.assertIn("New-ScheduledTaskAction", update)
+        self.assertNotIn("Unregister-ScheduledTask", update)
+
+    def test_a_current_action_needs_no_write(self):
+        runner = _RecordingRunner("CURRENT")
+        result = ea.repair_logon_action(Path(sys.executable), runner=runner)
+        self.assertEqual(result.outcome, ea.ElevatedAutostartOutcome.ALREADY_CURRENT)
+        self.assertEqual(runner.operations, ["query_logon_action"])
+
+    def test_an_absent_task_is_not_created(self):
+        runner = _RecordingRunner("ABSENT")
+        result = ea.repair_logon_action(Path(sys.executable), runner=runner)
+        self.assertEqual(result.outcome, ea.ElevatedAutostartOutcome.NOT_REGISTERED)
+        self.assertEqual(runner.operations, ["query_logon_action"])
+
+    def test_a_task_for_another_executable_is_left_alone(self):
+        runner = _RecordingRunner("OTHER")
+        result = ea.repair_logon_action(Path(sys.executable), runner=runner)
+        self.assertEqual(result.outcome, ea.ElevatedAutostartOutcome.SKIPPED)
+        self.assertEqual(runner.operations, ["query_logon_action"])
+
+    def test_unrecognised_output_fails_closed_without_writing(self):
+        runner = _RecordingRunner("something unexpected")
+        result = ea.repair_logon_action(Path(sys.executable), runner=runner)
+        self.assertEqual(result.outcome, ea.ElevatedAutostartOutcome.FAILED)
+        self.assertEqual(runner.operations, ["query_logon_action"])
+
+    def test_a_failed_query_is_reported_as_failed(self):
+        runner = _RecordingRunner(raises=OSError("powershell not found"))
+        result = ea.repair_logon_action(Path(sys.executable), runner=runner)
+        self.assertEqual(result.outcome, ea.ElevatedAutostartOutcome.FAILED)
+
+    def test_access_denied_on_update_says_admin_rights_are_needed(self):
+        class _DeniedOnUpdate(_RecordingRunner):
+            def __call__(self, script, operation):
+                self.calls.append((script, operation))
+                if operation == "repair_logon_action":
+                    raise OSError("powershell (repair) exit=1: Access is denied")
+                return "STALE"
+
+        runner = _DeniedOnUpdate()
+        result = ea.repair_logon_action(Path(sys.executable), runner=runner)
+        self.assertEqual(result.outcome, ea.ElevatedAutostartOutcome.FAILED)
+        self.assertIn("管理员", result.message)
+
+    def test_the_query_matches_this_executable_and_the_flag(self):
+        runner = _RecordingRunner("CURRENT")
+        target = Path(sys.executable)
+        ea.repair_logon_action(target, runner=runner)
+        query = runner.calls[0][0]
+        self.assertIn(str(target.resolve()), query)
+        self.assertIn(ea.LOGON_ARGUMENT, query)
+
+
 class ContractTests(unittest.TestCase):
     def test_every_public_function_accepts_an_injected_runner(self):
         """The module must stay testable without Windows: each public entry
@@ -460,6 +527,7 @@ class ContractTests(unittest.TestCase):
             "get_state_dict",
             "set_enabled",
             "register",
+            "repair_logon_action",
             "unregister",
         ):
             with self.subTest(function=name):

@@ -29,7 +29,10 @@ Qt is missing).
 from __future__ import annotations
 
 import copy
+import logging
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 from . import (
@@ -579,6 +582,97 @@ def describe_host_absence(detail: str = "") -> str:
     return f"{body}（{detail}）"
 
 
+def should_attempt_logon_action_repair(*, frozen: bool, elevated: bool) -> bool:
+    """Whether a window launch should try to repair a stale autostart task.
+
+    Frozen-only: a source-tree launch (pythonw/python) is not the executable
+    the installed task points at, so rewriting the task from it would be
+    wrong. Elevated-only: ``Set-ScheduledTask`` is a privileged write, and a
+    manual double-click would only add a fruitless access-denied round-trip
+    at startup. The task's own logon launch is both, which is exactly the
+    launch that needs the repair (see ``repair_logon_action``).
+    """
+
+    return bool(frozen and elevated)
+
+
+def repair_stale_logon_action_for_startup(
+    *,
+    launched_at_logon: bool,
+    frozen: bool,
+    elevated: bool,
+    target_exe: Path,
+    logger: Optional[logging.Logger] = None,
+) -> bool:
+    """Repair a stale logon task action before the settings window starts.
+
+    Returns True only when this launch repaired the task from a bare task
+    action to one carrying ``--autostart``. That makes this very first launch
+    after an upgrade behave like a logon launch (so "close the panel after
+    boot up" hides it now, not only from the next logon). Every other outcome
+    returns False so manual launches keep showing the window.
+
+    Synchronous on purpose: the result decides whether the window is treated
+    as a logon launch before the controller is built. It runs only when the
+    launch is frozen+elevated and did NOT already arrive with
+    ``--autostart``; after a successful repair the logon task passes the flag
+    and this function is skipped entirely on future logons.
+    """
+
+    if launched_at_logon:
+        return False
+    if not should_attempt_logon_action_repair(frozen=frozen, elevated=elevated):
+        return False
+
+    from . import elevated_autostart
+
+    try:
+        result = elevated_autostart.repair_logon_action(Path(target_exe))
+    except Exception:  # noqa: BLE001 - startup must survive any repair failure
+        (logger or logging.getLogger(__name__)).exception(
+            "autostart: logon action repair failed"
+        )
+        return False
+
+    if result.outcome is elevated_autostart.ElevatedAutostartOutcome.UPDATED:
+        (logger or logging.getLogger(__name__)).info(
+            "autostart: stale logon task action repaired; this launch is "
+            "treated as a logon launch"
+        )
+        return True
+    if result.outcome is not elevated_autostart.ElevatedAutostartOutcome.ALREADY_CURRENT:
+        (logger or logging.getLogger(__name__)).info(
+            "autostart: logon action repair outcome=%s: %s",
+            result.outcome.value,
+            result.message,
+        )
+    return False
+
+
+def repair_stale_logon_action_for_launch(
+    *, launched_at_logon: bool, logger: Optional[logging.Logger] = None
+) -> bool:
+    """Process-inspection wrapper around
+    :func:`repair_stale_logon_action_for_startup` for ``main()``."""
+
+    return repair_stale_logon_action_for_startup(
+        launched_at_logon=launched_at_logon,
+        frozen=bool(getattr(sys, "frozen", False)),
+        elevated=_is_process_elevated_safe(),
+        target_exe=Path(sys.executable),
+        logger=logger,
+    )
+
+
+def _is_process_elevated_safe() -> bool:
+    from . import elevated_autostart
+
+    try:
+        return bool(elevated_autostart.is_process_elevated())
+    except Exception:  # noqa: BLE001 - fail closed, never break startup
+        return False
+
+
 def main(*, launched_at_logon: bool = False) -> None:
     """Launches the Qt Quick/QML settings window (XRBM-030). Imports
     ``qt_settings_app`` lazily so importing THIS module (e.g. from
@@ -590,12 +684,20 @@ def main(*, launched_at_logon: bool = False) -> None:
     ``launched_at_logon`` is passed straight through from
     ``__main__._run_settings_window`` - True only for the ``--autostart``
     launch the scheduled task makes, so "close the panel after boot up"
-    cannot fire on an ordinary manual start.
+    cannot fire on an ordinary manual start. A stale task action (registered
+    before ``--autostart`` existed) is repaired first and, when repaired,
+    this launch is treated as the logon launch it actually was.
     """
+
+    effective_launched_at_logon = launched_at_logon or (
+        repair_stale_logon_action_for_launch(launched_at_logon=launched_at_logon)
+    )
 
     from . import qt_settings_app
 
-    qt_settings_app.run_settings_window(launched_at_logon=launched_at_logon)
+    qt_settings_app.run_settings_window(
+        launched_at_logon=effective_launched_at_logon
+    )
 
 
 if __name__ == "__main__":

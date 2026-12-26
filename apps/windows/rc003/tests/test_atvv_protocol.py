@@ -196,6 +196,30 @@ class PostprocessTests(unittest.TestCase):
         result = proto.postprocess([1000], gain_db=float("nan"))
         self.assertEqual(result, [1000])
 
+    def test_three_tap_is_the_default(self):
+        # The reference behaviour must be what an unqualified call gets, or the
+        # A/B below would silently be measuring two non-default modes.
+        self.assertEqual(
+            proto.postprocess([0, 100, 0], gain_db=0.0),
+            proto.postprocess([0, 100, 0], gain_db=0.0, filter_mode="three_tap"),
+        )
+
+    def test_off_mode_leaves_samples_unsmoothed(self):
+        # Same input as test_smooths_interior_samples: the 3-tap turns the
+        # interior 100 into 50, "off" must leave it at 100.
+        result = proto.postprocess([0, 100, 0], gain_db=0.0, filter_mode="off")
+        self.assertEqual(result, [0, 100, 0])
+
+    def test_off_mode_still_applies_gain(self):
+        # The flag selects the smoother only -- dropping the gain too would make
+        # the A/B measure two changes at once.
+        result = proto.postprocess([1000], gain_db=24.0, filter_mode="off")
+        self.assertGreater(result[0], 1000)
+
+    def test_unknown_filter_mode_raises(self):
+        with self.assertRaises(ValueError):
+            proto.postprocess([0, 100, 0], gain_db=0.0, filter_mode="butterworth")
+
 
 class FrameAccumulatorTests(unittest.TestCase):
     def test_exact_boundary_chunking(self):

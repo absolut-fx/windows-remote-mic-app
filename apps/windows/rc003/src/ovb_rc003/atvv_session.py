@@ -153,8 +153,19 @@ class ATVVSession:
     leaks across a reconnect (there is no shared/global session state).
     """
 
-    def __init__(self, gain_db: float = 10.0, clock: ClockFn = time.monotonic) -> None:
+    def __init__(
+        self,
+        gain_db: float = 10.0,
+        clock: ClockFn = time.monotonic,
+        post_filter: str = proto.POST_FILTER_THREE_TAP,
+    ) -> None:
+        if post_filter not in proto.POST_FILTER_MODES:
+            raise ValueError(
+                f"unknown post_filter {post_filter!r}; expected one of "
+                f"{proto.POST_FILTER_MODES}"
+            )
         self.gain_db = gain_db
+        self.post_filter = post_filter
         self._clock = clock
         self._decoder = proto.IMAADPCMDecoder()
         self._dc_filter = proto.DCHighPassFilter()
@@ -239,7 +250,7 @@ class ATVVSession:
                 self._pending_sync = None
             decoded = self._decoder.decode(frame)
             centered = self._dc_filter.process(decoded)
-            samples.extend(proto.postprocess(centered, self.gain_db))
+            samples.extend(proto.postprocess(centered, self.gain_db, self.post_filter))
         return samples
 
     def mic_open_command(self) -> bytes:

@@ -33,11 +33,39 @@ What this module is deliberately NOT
   Two copies of that rule would eventually disagree, and the failure would be a
   watcher that fires for a device the connect path refuses (or the reverse).
 - **Not an address store.** ``identity.py`` deliberately refuses to persist a
-  Bluetooth address; this module does not reintroduce one. It matches the
-  advertised name, exactly as ``discover_candidates`` does.
+  Bluetooth address; this module does not either. What it *does* accept is a
+  caller-supplied, in-memory lookup of the currently paired remote's address
+  (derived on each discovery from the paired ``DeviceInformation.id``). It is
+  never written to config, and it is refreshed from the live paired list
+  rather than remembered across runs.
 - **Not a "the device is advertising" level signal.** See the edge-trigger
   note below; it is a "the device just came back" signal, and the difference is
   what keeps the retry loop from spinning.
+
+Why the paired address is needed (measured 2026-12-25)
+------------------------------------------------------
+
+The name filter alone cannot see the wake that matters. Captured during a real
+press with the link down: the remote sends a burst of **connectable directed**
+advertisements (``advertisement_type == 1``, ``ADV_DIRECT_IND``) from its own
+address with ``local_name == ""`` and no payload; Windows' own HOGP driver
+reconnects the HID collection ~70 ms later, and after that the remote stops
+advertising. The bridge's watcher saw ~100 of those events and matched **0**,
+because ``matches_rc003_name("")`` is False. It stayed blind for the whole
+60 s backoff, then its next timer tick connected in ~1.8 s - the reported
+30-40 s cold-start wait.
+
+So a match is now either of:
+
+* the advertised name satisfies ``identity.matches_rc003_name`` (the original
+  signal, still the only one available before discovery has run), or
+* the advertisement's ``bluetooth_address`` equals the paired remote's address
+  supplied by the caller.
+
+The second rule intentionally does not inspect the advertisement type: on a
+link that is down, *any* advertisement from that address means the remote is
+awake. It also recovers the name-less advertisements that a passive name filter
+misses. A missing/unknown address simply falls back to the name rule.
 
 The edge trigger, and why it is not optional
 --------------------------------------------
@@ -82,11 +110,12 @@ used to unsubscribe. Getting this wrong is **silent**: ``stop()`` catches
 ``Exception`` to keep teardown from raising, so a ``TypeError`` there becomes
 one ``info`` line and a subscription that outlives the sleep.
 
-A known limitation, stated rather than hidden: if the remote advertises
-*without* a local name, this watcher cannot match it. Active scanning
-(``BluetoothLEScanningMode.ACTIVE``) requests the scan response, which is where
-the name normally lives, so this should hold for the RC003 — but it is the
-reason the timer stays in charge.
+A known limitation that is now covered by the address rule: if the remote
+advertises *without* a local name, the name rule alone cannot match it. Active
+scanning (``BluetoothLEScanningMode.ACTIVE``) requests the scan response, which
+is where the name normally lives, but the RC003's wake burst is directed and
+carries no name at all. That is why :class:`Rc003AdvertisementWatcher` also
+accepts the paired address (see "Why the paired address is needed" above).
 """
 
 from __future__ import annotations
@@ -158,6 +187,20 @@ def advertised_name(args: Any) -> str:
     return name or ""
 
 
+def advertised_address(args: Any) -> Optional[int]:
+    """The advertiser's 48-bit Bluetooth address, or ``None``.
+
+    Tolerant for the same reason as :func:`advertised_name`: this runs on a
+    WinRT callback thread, so a missing or malformed field must read as "no
+    address" rather than raise. Zero and booleans are not addresses.
+    """
+
+    address = getattr(args, "bluetooth_address", None)
+    if isinstance(address, int) and not isinstance(address, bool) and address > 0:
+        return address
+    return None
+
+
 class Rc003AdvertisementWatcher:
     """Fires ``on_advertisement`` once when the RC003 comes back into range.
 
@@ -165,6 +208,11 @@ class Rc003AdvertisementWatcher:
     thread. It must therefore be thread-safe and must not raise; the callback
     here catches and logs rather than letting an exception escape into the
     WinRT event dispatcher.
+
+    ``remote_address`` is an optional callable returning the paired remote's
+    BLE address (or ``None`` while unknown). It is read on each advertisement
+    rather than captured at construction because the watcher is built before
+    the first discovery has supplied the address.
     """
 
     def __init__(
@@ -174,12 +222,14 @@ class Rc003AdvertisementWatcher:
         logger: Optional[logging.Logger] = None,
         quiet_seconds: float = DEFAULT_QUIET_SECONDS,
         clock: Optional[Callable[[], float]] = None,
+        remote_address: Optional[Callable[[], Optional[int]]] = None,
     ) -> None:
         self._on_advertisement = on_advertisement
         self._winrt = winrt
         self._logger = logger
         self._quiet_seconds = quiet_seconds
         self._clock = clock or time.monotonic
+        self._remote_address = remote_address
         self._watcher: Any = None
         self._handler: Any = None
         #: The EventRegistrationToken ``add_received`` returned. Kept because
@@ -266,7 +316,19 @@ class Rc003AdvertisementWatcher:
     def _handle(self, args: Any) -> None:
         self.advertisements_seen += 1
         name = advertised_name(args)
-        if not identity.matches_rc003_name(name):
+        address = advertised_address(args)
+        expected = None
+        if self._remote_address is not None:
+            try:
+                expected = self._remote_address()
+            except Exception as exc:  # noqa: BLE001 - never escape into WinRT
+                if self._logger is not None:
+                    self._logger.info(
+                        "advertisement remote-address lookup failed (ignored): %s",
+                        exc,
+                    )
+        matched_by_address = expected is not None and address == expected
+        if not matched_by_address and not identity.matches_rc003_name(name):
             return
         self.matches_seen += 1
 
@@ -282,11 +344,13 @@ class Rc003AdvertisementWatcher:
         if self._logger is not None:
             # Once per wake, which is the signal this module exists for. It
             # should be visible at the moment it arrives, not inferred later
-            # from a timestamp gap in the retry log.
+            # from a timestamp gap in the retry log. The address itself is not
+            # logged: the match reason is enough.
             self._logger.info(
-                "advertisement: RC003 is awake (name=%r) — ending the reconnect "
-                "sleep early",
+                "advertisement: RC003 is awake (name=%r, matched_by=%s) — ending "
+                "the reconnect sleep early",
                 name,
+                "paired_address" if matched_by_address else "name",
             )
         self._on_advertisement(name)
 
@@ -547,5 +611,6 @@ __all__ = [
     "Rc003AdvertisementWatcher",
     "ScanningWake",
     "WatcherModules",
+    "advertised_address",
     "advertised_name",
 ]

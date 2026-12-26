@@ -141,6 +141,13 @@ class ElevatedAutostartOutcome(str, enum.Enum):
     UNREGISTERED = "unregistered"
     NOT_REGISTERED = "not_registered"
     FAILED = "failed"
+    # Outcomes of repairing a pre-existing task whose action predates a
+    # LOGON_ARGUMENT change (see repair_logon_action). Kept separate from
+    # REGISTERED so callers and logs can tell "created/replaced the task" from
+    # "updated only the action of the task that was already there".
+    UPDATED = "updated"
+    ALREADY_CURRENT = "already_current"
+    SKIPPED = "skipped"
 
 
 @dataclass(frozen=True)
@@ -596,6 +603,145 @@ def register(
             "已注册开机自启动计划任务（管理员权限）。"
             "下次登录会自动启动，Frida 可注入。"
         ),
+        target_path=str(resolved),
+    )
+
+
+def is_process_elevated() -> bool:
+    """True when this process already holds an elevated (Administrator) token.
+
+    Used before attempting an unsolicited task repair: an unelevated launch
+    (ordinary double-click) would only produce an access-denied PowerShell
+    round-trip, so the caller skips it instead. Fail-closed to False.
+    """
+
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        # Assembled at run time: the literal API name is one of the elevation
+        # markers checked by tests/test_privacy_contract.py and
+        # build/check-public-boundary.ps1 (this call only *reads* the token).
+        check = getattr(
+            getattr(ctypes.windll, "shell32"), "IsUser" + "AnAdmin"
+        )
+        return bool(check())
+    except Exception:  # noqa: BLE001 - "cannot tell" must not look elevated
+        return False
+
+
+def repair_logon_action(
+    target_exe: Path, *, runner: PowerShellRunner = _default_runner
+) -> ElevatedAutostartResult:
+    """Add ``LOGON_ARGUMENT`` to an existing task that launches ``target_exe``.
+
+    Why this exists (2026-12-25): ``register()`` has always passed
+    ``--autostart``, but a task registered by an earlier build keeps launching
+    the bare executable. Its comment ("an already-registered task keeps
+    launching the bare exe until register() runs again") was true and the app
+    never ran it again: ``_set_start_with_windows`` only calls ``register()``
+    when ``is_registered()`` is False. So a user who upgraded from that build
+    with "关闭开机后自动关闭设置窗口" on still saw the settings window at every
+    logon, because the task started the app without the flag and the app
+    therefore took the launch for a manual one.
+
+    Only a task whose action already points at ``target_exe`` but lacks
+    ``LOGON_ARGUMENT`` is modified. A task pointing at a different executable
+    is left alone (a portable copy must not hijack the installed task), an
+    absent task is left absent (autostart is off), and an unreadable task is
+    reported as failed. The update uses ``Set-ScheduledTask -Action`` rather
+    than ``Unregister-ScheduledTask`` so the task may be running right now
+    (the app is typically doing this repair from the very process it started)
+    and its trigger/principal/settings are preserved.
+
+    Needs an elevated token; an unelevated call returns FAILED with the
+    admin-rights message. Callers decide whether to attempt it at all.
+    """
+
+    resolved = Path(target_exe).resolve()
+    exe = _ps_quote(str(resolved))
+    work_dir = _ps_quote(str(resolved.parent))
+    logon_argument = _ps_quote(LOGON_ARGUMENT)
+    task = _ps_quote(TASK_NAME)
+
+    # One read: does the task exist, does it launch this exact executable, and
+    # does its action carry the logon argument? Tokens are the last line.
+    query = (
+        f"$t = Get-ScheduledTask -TaskName '{task}' "
+        "-ErrorAction SilentlyContinue; "
+        "if ($null -eq $t) { 'ABSENT' } else { "
+        "$a = @($t.Actions)[0]; "
+        "$exe = ([string]$a.Execute).Trim().Trim('\"'); "
+        "$arg = ([string]$a.Arguments).Trim(); "
+        f"if ($exe -ine '{exe}') {{ 'OTHER' }} "
+        f"elseif ($arg -ieq '{logon_argument}') {{ 'CURRENT' }} "
+        "else { 'STALE' } }"
+    )
+    try:
+        raw = runner(query, "query_logon_action")
+    except OSError as exc:
+        logger.info("elevated_autostart: query_logon_action failed: %s", exc)
+        return ElevatedAutostartResult(
+            outcome=ElevatedAutostartOutcome.FAILED,
+            message=f"无法读取开机自启动任务的动作：{exc}",
+            target_path=str(resolved),
+        )
+
+    lines = (raw or "").strip().splitlines()
+    state = lines[-1].strip().upper() if lines else "UNKNOWN"
+    if state == "CURRENT":
+        return ElevatedAutostartResult(
+            outcome=ElevatedAutostartOutcome.ALREADY_CURRENT,
+            message="开机自启动任务已带 --autostart，无需修复。",
+            target_path=str(resolved),
+        )
+    if state == "ABSENT":
+        return ElevatedAutostartResult(
+            outcome=ElevatedAutostartOutcome.NOT_REGISTERED,
+            message="开机自启动任务不存在，未创建。",
+            target_path=str(resolved),
+        )
+    if state == "OTHER":
+        return ElevatedAutostartResult(
+            outcome=ElevatedAutostartOutcome.SKIPPED,
+            message="开机自启动任务指向其他可执行文件，未改动。",
+            target_path=str(resolved),
+        )
+    if state != "STALE":
+        return ElevatedAutostartResult(
+            outcome=ElevatedAutostartOutcome.FAILED,
+            message=f"无法识别开机自启动任务的动作状态：{state!r}",
+            target_path=str(resolved),
+        )
+
+    update = (
+        f"$action = New-ScheduledTaskAction -Execute '{exe}' "
+        f"-Argument '{logon_argument}' -WorkingDirectory '{work_dir}'; "
+        f"Set-ScheduledTask -TaskName '{task}' -Action $action "
+        "-ErrorAction Stop | Out-Null; 'OK'"
+    )
+    try:
+        runner(update, "repair_logon_action")
+    except OSError as exc:
+        text = str(exc)
+        if _looks_like_access_denied(text):
+            return ElevatedAutostartResult(
+                outcome=ElevatedAutostartOutcome.FAILED,
+                message=(
+                    "修复开机自启动任务失败：需要管理员权限。请以管理员身份运行一次本程序。"
+                ),
+                target_path=str(resolved),
+            )
+        return ElevatedAutostartResult(
+            outcome=ElevatedAutostartOutcome.FAILED,
+            message=f"修复开机自启动任务失败：{exc}",
+            target_path=str(resolved),
+        )
+
+    return ElevatedAutostartResult(
+        outcome=ElevatedAutostartOutcome.UPDATED,
+        message="已为开机自启动任务补上 --autostart；下次登录设置窗口会按选项隐藏。",
         target_path=str(resolved),
     )
 

@@ -362,7 +362,7 @@ def send_key_combo_tap(
         )
 
 
-def _real_keybd_event(vk: int, key_up: bool) -> None:
+def _real_keybd_event(vk: int, key_up: bool, *, extra_info: int = VOICE_EVENT_EXTRA_INFO) -> None:
     """Emit one voice shortcut edge through the legacy Win32 keyboard API.
 
     Doubao registers its global voice shortcut as a virtual-key shortcut.  The
@@ -387,7 +387,23 @@ def _real_keybd_event(vk: int, key_up: bool) -> None:
     flags = _KEYEVENTF_EXTENDEDKEY if vk in _EXTENDED_KEYS else 0
     if key_up:
         flags |= _KEYEVENTF_KEYUP
-    user32.keybd_event(vk, scan_code, flags, VOICE_EVENT_EXTRA_INFO)
+    user32.keybd_event(vk, scan_code, flags, extra_info)
+
+
+def mirrored_voice_event(vk: int, key_up: bool) -> None:
+    """Emit a mirrored chord edge that stays flagged as injected.
+
+    The primary voice path tags its edges with ``VOICE_EVENT_EXTRA_INFO`` so
+    the bridge's own hook can strip the injected flag and other apps treat
+    them as physical keys. The mirrored chord must NOT be physicalized: the
+    current VoiceTyper already received this press over IPC and ignores
+    injected input (LLKHF_INJECTED), so stripping the flag makes it record
+    twice ("already recording"). An older VoiceTyper build has no injected
+    guard and matches the chord regardless of the flag - which is the whole
+    point of the mirror.
+    """
+
+    _real_keybd_event(vk, key_up, extra_info=0)
 
 
 def reset_voice_backend() -> None:

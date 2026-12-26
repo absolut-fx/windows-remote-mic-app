@@ -68,6 +68,10 @@ class DefaultConfigPrivacyTests(unittest.TestCase):
         self.assertEqual(config.default_config()["voice_hotkey"], "ralt+space")
         self.assertEqual(config.default_config()["gain_db"], 10.0)
 
+    def test_post_filter_defaults_to_the_reference_smoother(self):
+        # A new key must not change what reaches the host for an existing user.
+        self.assertEqual(config.default_config()["post_filter"], "three_tap")
+
     def test_default_config_contains_no_forbidden_identity_fields(self):
         defaults = config.default_config()
         self.assertFalse(config.FORBIDDEN_KEYS.intersection(defaults.keys()))
@@ -256,6 +260,36 @@ class RoundTripTests(unittest.TestCase):
             path = Path(tmp) / "does-not-exist.json"
             loaded = config.load_config(path)
             self.assertEqual(loaded, config.default_config())
+
+
+class PostFilterNormalizationTests(unittest.TestCase):
+    def test_off_survives_a_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text('{"post_filter": "off"}\n', encoding="utf-8")
+            self.assertEqual(config.load_config(path)["post_filter"], "off")
+
+    def test_unknown_value_is_repaired_to_the_default(self):
+        # Repair, not reject: a typo must not change what reaches the mic, and
+        # must not stop the bridge from starting either.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text('{"post_filter": "butterworth"}\n', encoding="utf-8")
+            self.assertEqual(config.load_config(path)["post_filter"], "three_tap")
+
+    def test_non_string_value_is_repaired_to_the_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text('{"post_filter": 3}\n', encoding="utf-8")
+            self.assertEqual(config.load_config(path)["post_filter"], "three_tap")
+
+    def test_save_repairs_before_persisting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            to_save = config.default_config()
+            to_save["post_filter"] = "nonsense"
+            config.save_config(path, to_save)
+            self.assertEqual(config.load_config(path)["post_filter"], "three_tap")
 
     def test_key_bindings_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:

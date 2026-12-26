@@ -9,10 +9,11 @@ this path makes to the wire, and the steps were being repaired one at a time:
     has no cached alternative to consult.
 
 Both are tested by calling the unit under test directly - ``_require_characteristic``
-is a staticmethod and ``_subscribe_notifications`` touches only the
-characteristic - so neither test needs a session, a connect(), or any of the
-teardown discipline that comes with them. The full connect() path remains
-covered by test_ble_transport_contract, which is where that discipline lives.
+needs a session (it reads the per-attempt cold flag) but not a ``connect()``, and
+``_subscribe_notifications`` touches only the characteristic - so neither test
+needs a device, and neither inherits the teardown discipline that comes with a
+real connection. The full connect() path remains covered by
+test_ble_transport_contract, which is where that discipline lives.
 """
 
 import asyncio
@@ -441,6 +442,9 @@ class AttemptBudgetTests(_LoopOwningTestCase):
         env = fake_winrt.FakeWinRTEnvironment()
         session = self._session(env)
         started = time.perf_counter() - (session._CONNECT_ATTEMPT_BUDGET + 1.0)
+        # The ceiling is measured from the last call that proved the LINK works,
+        # so a stalled attempt has to have no progress to be abandoned at all.
+        session._last_wire_progress = started
 
         with self.assertRaises(ConnectionError) as ctx:
             session._check_attempt_budget(started, "characteristics")
@@ -458,6 +462,70 @@ class AttemptBudgetTests(_LoopOwningTestCase):
         elapsed = session._check_attempt_budget(started, "characteristics")
 
         self.assertLess(elapsed, session._CONNECT_ATTEMPT_BUDGET)
+
+    def test_a_wire_success_resets_the_budget(self):
+        """The 2026-10-29 cold connect, as a rule.
+
+        Measured: the audio CCCD write SUCCEEDED at 16:22:22 after 27.7 s of an
+        attempt whose budget was 20 s, and the attempt was thrown away 23 ms
+        later. The remaining work never ran and the next attempt - 6 s of
+        backoff later - connected in 1.5 s, so a present device cost ~35 s.
+        A success is proof the link is up; it must buy the attempt more time.
+        """
+        import time
+
+        env = fake_winrt.FakeWinRTEnvironment()
+        session = self._session(env)
+        started = time.perf_counter() - (session._CONNECT_ATTEMPT_BUDGET + 7.7)
+
+        session._note_wire_progress()
+
+        # Must not raise: 27.7 s into the attempt, but the link just answered.
+        elapsed = session._check_attempt_budget(started, "cccd")
+        self.assertGreater(elapsed, session._CONNECT_ATTEMPT_BUDGET)
+
+    def test_the_cache_answer_does_not_reset_the_budget(self):
+        """A cache-served characteristic is not progress.
+
+        The CACHED path answers while the link is dead - that is the point of
+        it. Counting it as progress would let a doomed attempt reset its own
+        budget forever, which is the 55 s grind the budget exists to stop.
+        """
+        import time
+
+        env = fake_winrt.FakeWinRTEnvironment()
+        session = self._session(env)
+        started = time.perf_counter() - (session._CONNECT_ATTEMPT_BUDGET + 1.0)
+        session._last_wire_progress = started
+
+        service = _CacheModeAwareService(
+            uncached_status=UNREACHABLE, uncached=[],
+            cached_status=SUCCESS,
+            cached=[_characteristic("ab5e0002-5a21-4f05-bc7d-af01f617b664")],
+        )
+        session._wire_is_cold = True
+        got = self._run(
+            session._require_characteristic(
+                service,
+                "ab5e0002-5a21-4f05-bc7d-af01f617b664",
+                env.build_winrt_modules(),
+            )
+        )
+        self.assertIsNotNone(got, "the cached path should have answered")
+        # ... and the budget clock must not have moved.
+        self.assertEqual(session._last_wire_progress, started)
+
+    def test_a_doomed_attempt_still_trips_the_budget(self):
+        """No wire success ever arrives, so the attempt is still capped."""
+        import time
+
+        env = fake_winrt.FakeWinRTEnvironment()
+        session = self._session(env)
+        started = time.perf_counter() - (session._CONNECT_ATTEMPT_BUDGET + 3.0)
+        session._last_wire_progress = started
+
+        with self.assertRaises(ConnectionError):
+            session._check_attempt_budget(started, "cccd")
 
 
 if __name__ == "__main__":

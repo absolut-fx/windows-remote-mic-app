@@ -18,3 +18,6 @@ src/ovb_rc003/frida_assets/*.xz
 launch-*.cmd
 launch-*.out
 launch-app-hidden.py
+
+# Local build/test logs (not part of the source release).
+build/*.log

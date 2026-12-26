@@ -25,11 +25,14 @@ from ovb_rc003.advertisement_watcher import (
     Rc003AdvertisementWatcher,
     ScanningWake,
     WatcherModules,
+    advertised_address,
     advertised_name,
 )
 
 RC003_NAME = "MI RC"
 OTHER_NAME = "JBL Flip 5"
+RC003_ADDRESS = 0xA1B2C3D4E5F6
+OTHER_ADDRESS = 0x112233445566
 
 
 def _run(coro):
@@ -119,8 +122,15 @@ class _FakeAdvertisement:
 
 
 class _FakeArgs:
-    def __init__(self, local_name):
+    def __init__(
+        self,
+        local_name,
+        bluetooth_address=None,
+        advertisement_type=0,
+    ):
         self.advertisement = _FakeAdvertisement(local_name)
+        self.bluetooth_address = bluetooth_address
+        self.advertisement_type = advertisement_type
 
 
 class _FakeClock:
@@ -205,6 +215,114 @@ class NameFilterTests(unittest.TestCase):
 
     def test_advertised_name_tolerates_an_empty_local_name(self):
         self.assertEqual(advertised_name(_FakeArgs("")), "")
+
+
+class PairedAddressWakeTests(unittest.TestCase):
+    """The 2026-12-25 wake burst is a *directed* advertisement with an empty
+    local name. The name filter matched 0 of ~100 of them; the paired address
+    is what makes the wake visible."""
+
+    def test_a_directed_unnamed_advertisement_from_the_paired_address_fires(self):
+        watcher, created, names = _make_watcher(
+            remote_address=lambda: RC003_ADDRESS
+        )
+        watcher.start()
+        created[0].fire_received(
+            _FakeArgs(
+                "",
+                bluetooth_address=RC003_ADDRESS,
+                advertisement_type=1,
+            )
+        )
+        self.assertEqual(names, [""])
+        self.assertEqual(watcher.matches_seen, 1)
+        self.assertEqual(watcher.notifications_fired, 1)
+
+    def test_an_unnamed_advertisement_from_another_address_does_not_fire(self):
+        watcher, created, names = _make_watcher(
+            remote_address=lambda: RC003_ADDRESS
+        )
+        watcher.start()
+        created[0].fire_received(
+            _FakeArgs(
+                "",
+                bluetooth_address=OTHER_ADDRESS,
+                advertisement_type=1,
+            )
+        )
+        self.assertEqual(names, [])
+        self.assertEqual(watcher.matches_seen, 0)
+
+    def test_without_a_known_paired_address_only_names_match(self):
+        watcher, created, names = _make_watcher(remote_address=lambda: None)
+        watcher.start()
+        created[0].fire_received(
+            _FakeArgs(
+                "",
+                bluetooth_address=RC003_ADDRESS,
+                advertisement_type=1,
+            )
+        )
+        self.assertEqual(names, [])
+        self.assertEqual(watcher.matches_seen, 0)
+
+    def test_the_address_is_read_at_match_time_not_at_construction(self):
+        """The watcher is built before the first discovery supplies the
+        address, so a provider that starts empty must start working later."""
+        known = {"address": None}
+        watcher, created, names = _make_watcher(
+            remote_address=lambda: known["address"]
+        )
+        watcher.start()
+        directed = _FakeArgs(
+            "", bluetooth_address=RC003_ADDRESS, advertisement_type=1
+        )
+        created[0].fire_received(directed)
+        self.assertEqual(names, [])
+        known["address"] = RC003_ADDRESS
+        created[0].fire_received(directed)
+        self.assertEqual(names, [""])
+
+    def test_a_burst_of_directed_wakes_fires_once(self):
+        clock = _FakeClock()
+        watcher, created, names = _make_watcher(
+            clock=clock, remote_address=lambda: RC003_ADDRESS
+        )
+        watcher.start()
+        for _ in range(10):
+            created[0].fire_received(
+                _FakeArgs(
+                    "",
+                    bluetooth_address=RC003_ADDRESS,
+                    advertisement_type=1,
+                )
+            )
+            clock.advance(0.1)
+        self.assertEqual(names, [""])
+        self.assertEqual(watcher.notifications_fired, 1)
+
+    def test_a_raising_address_provider_still_allows_name_matching(self):
+        def boom():
+            raise RuntimeError("no discovery yet")
+
+        watcher, created, names = _make_watcher(remote_address=boom)
+        watcher.start()
+        created[0].fire_received(_FakeArgs(RC003_NAME))
+        self.assertEqual(names, [RC003_NAME])
+
+    def test_advertised_address_tolerates_missing_or_invalid_fields(self):
+        self.assertIsNone(advertised_address(object()))
+        self.assertIsNone(advertised_address(_FakeArgs(RC003_NAME)))
+        self.assertIsNone(advertised_address(_FakeArgs("", bluetooth_address=0)))
+        self.assertIsNone(
+            advertised_address(_FakeArgs("", bluetooth_address="C05D39C2C9C3"))
+        )
+        self.assertEqual(
+            advertised_address(
+                _FakeArgs("", bluetooth_address=RC003_ADDRESS)
+            ),
+            RC003_ADDRESS,
+        )
 
 
 class StartStopTests(unittest.TestCase):

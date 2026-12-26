@@ -124,6 +124,12 @@ def default_config() -> Dict[str, Any]:
         # RC003's upstream decoder applies a 10 dB speech gain before the
         # 16 kHz PCM is sent to the virtual microphone.
         "gain_db": 10.0,
+        # Which smoother runs before the gain (see atvv_protocol.postprocess):
+        # "three_tap" matches the upstream PCMPostprocessor, "off" bypasses it.
+        # Default is the reference behaviour; "off" exists for A/B on real
+        # dictation, because the 3-tap's -6 dB at 4 kHz / -16.7 dB at 6 kHz is
+        # certain arithmetic but its cost to transcription is unmeasured.
+        "post_filter": "three_tap",
         "retry_delay": 5.0,
         "max_retry_delay": 60.0,
         "voice_shortcut_enabled": True,
@@ -138,6 +144,15 @@ def default_config() -> Dict[str, Any]:
         # local named pipe, so the host never has to recognise a synthetic
         # chord. See voice_trigger.py and docs/input-seam.md.
         "voice_trigger": "keyboard",
+        # Opt-in companion to "ipc": after the host accepts the frame, also
+        # inject the configured chord (voice_hotkey, e.g. Alt+F5) as a real
+        # key press. The pipe stays the primary delivery to VoiceTyper; the
+        # injected chord is how any host that listens on the hotkey itself
+        # (an older VoiceTyper build, or another app bound to the same key as
+        # the remote mic) sees the press. The current VoiceTyper ignores
+        # injected input, so it is not triggered twice. Has no effect with
+        # "keyboard" (that transport already emits the chord).
+        "voice_mirror_chord": False,
         # Empty until the user explicitly picks one in settings; voice fails
         # closed while this is empty (see audio_output.resolve_selected_endpoint).
         # Both fields together disambiguate endpoints that share a display
@@ -186,6 +201,7 @@ def load_config(path: Path) -> Dict[str, Any]:
         config.update(stored)
     _normalize_voice_hotkey(config)
     _normalize_voice_trigger(config)
+    _normalize_post_filter(config)
     return config
 
 
@@ -194,7 +210,26 @@ def save_config(path: Path, config: Dict[str, Any]) -> None:
     persisted = dict(config)
     _normalize_voice_hotkey(persisted)
     _normalize_voice_trigger(persisted)
+    _normalize_post_filter(persisted)
     _save_json_atomic(path, persisted)
+
+
+def _normalize_post_filter(config: Dict[str, Any]) -> None:
+    """Repair an unusable ``post_filter`` value to the shipped default.
+
+    Repair rather than reject, matching ``_normalize_voice_trigger``: an
+    unrecognised value falls back to ``three_tap`` - the behaviour that shipped
+    before this key existed - so a typo can never silently change what reaches
+    the host's microphone. ``ATVVSession`` still raises on an unknown mode, so
+    a caller that bypasses ``load_config`` gets a loud failure instead of a
+    silent default.
+    """
+
+    from . import atvv_protocol
+
+    raw = config.get("post_filter")
+    if raw not in atvv_protocol.POST_FILTER_MODES:
+        config["post_filter"] = atvv_protocol.POST_FILTER_THREE_TAP
 
 
 def _normalize_voice_trigger(config: Dict[str, Any]) -> None:
